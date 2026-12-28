@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data.txt"
 STATUS = ROOT / "status.txt"
+FX_CACHE = ROOT / "fx_cache.json"
+LANG_CACHE = ROOT / "lang_cache.json"
 POLL_SECONDS = max(60, int(os.environ.get("SCOUT_POLL_SECONDS", "120")))
 DEMO_MODE = os.environ.get("DEMO_MODE", "0") == "1"
 QUERIES = [q.strip() for q in os.environ.get("SCOUT_QUERIES", "").split(";;") if q.strip()] or [
@@ -44,6 +47,58 @@ AGGREGATOR_REPOS = {
     "bx1-dev/bounty-board",
     "saidur-droid/mergeearn",
 }
+FALLBACK_IDR_RATE = 16000.0
+LANG_FETCH_BUDGET = 30
+USER_AGENT = "hachi-bounty-scout-hackmas"
+LAST_RATE_REMAINING: int | None = None
+
+# Amount with optional thousands separators and k/m suffix.
+# (?![0-9]) stops the engine from shrinking "25" to "2" so a later
+# non-USD lookahead can succeed on "[BOUNTY: 25 RTC]".
+_AMOUNT = r"([0-9][0-9,]*(?:\.[0-9]+)?)(?![0-9])\s*([kKmM])?"
+_NON_USD = r"(?:rtc|sol|eth|btc|bnb|matic|eur|gbp|jpy|cny|inr|aud|cad|nzd|chf)"
+_NOT_TOKEN = r"(?!\s*" + _NON_USD + r"\b)"
+_NOT_UNIT = r"(?![ \t]*(?:coins?|points?|stars?|comments?|issues?)\b)"
+USD_PATTERNS = [
+    re.compile(r"(?:US\s*)?\$\s*" + _AMOUNT + _NOT_TOKEN, re.I),
+    re.compile(r"\b(?:USD|USDC)\s*\$?\s*" + _AMOUNT + _NOT_TOKEN, re.I),
+    re.compile(r"\b" + _AMOUNT + r"\s*(?:USD|USDC|dollars?)\b", re.I),
+]
+# Same-line only: "Coin Reward\\n31 coins" is not a USD bounty.
+BARE_PATTERNS = [
+    re.compile(
+        r"\b(?:bounty|reward|prize|payout)[ \t]*[:\-]?[ \t]*\$?[ \t]*" + _AMOUNT
+        + _NOT_TOKEN + _NOT_UNIT,
+        re.I,
+    ),
+]
+MONEY_PATTERNS = USD_PATTERNS + BARE_PATTERNS
+# Watcher/grant/backlog noise that flooded the old ranking: skip it.
+NOISE_RE = re.compile(r"policy-blocked|bounty-watch|grant application|backlog", re.I)
+LANGUAGES = {
+    "python": ("python", "django", "flask", "fastapi", "pytest"),
+    "javascript": ("javascript", "node.js", "nodejs", "react", "vue"),
+    "typescript": ("typescript", "next.js", "angular"),
+    "rust": ("rust", "cargo", "solana program", "anchor"),
+    "go": ("golang", " go ", "go module", "golang"),
+    "solidity": ("solidity", "evm", "smart contract", "foundry", "hardhat"),
+    "java": ("java", "spring boot"),
+    "kotlin": ("kotlin",),
+    "c++": ("c++", "cpp", "cmake"),
+    "c": (" ansi c", " c99", " gcc", "makefile"),
+    "ruby": ("ruby", "rails"),
+    "php": (" php", "laravel"),
+    "swift": ("swift", "swiftui"),
+    "shell": (" bash", "shell script", "zsh"),
+}
+FX_SOURCES = [
+    ("open.er-api.com", "https://open.er-api.com/v6/latest/USD"),
+    ("frankfurter", "https://api.frankfurter.app/latest?from=USD&to=IDR"),
+    ("currency-api",
+     "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json"),
+    ("currency-api-pages",
+     "https://latest.currency-api.pages.dev/v1/currencies/usd.json"),
+]
 
 
 def parse_connector_find(payload: dict) -> tuple[str | None, str, str]:
@@ -75,7 +130,17 @@ def discover_gateway(provider: str = "github") -> tuple[str | None, str, str]:
         return None, "unavailable", "sprite-env returned non-JSON output."
 
 
+def http_get_json(url: str, headers: dict | None = None, timeout: int = 30) -> dict:
+    req = urllib.request.Request(url, headers=headers or {
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def gateway_get_json(gateway: str, path: str, params: dict | None = None) -> dict:
+    global LAST_RATE_REMAINING
     url = gateway + path
     if params:
         url += "?" + urllib.parse.urlencode(params)
@@ -83,50 +148,71 @@ def gateway_get_json(gateway: str, path: str, params: dict | None = None) -> dic
     # identifies this Sprite and attaches the credential outside it.
     req = urllib.request.Request(url, headers={
         "Accept": "application/vnd.github+json",
-        "User-Agent": "hachi-bounty-scout-hackmas",
+        "User-Agent": USER_AGENT,
         "X-GitHub-Api-Version": "2022-11-28",
     })
     with urllib.request.urlopen(req, timeout=30) as resp:
+        # Search and core quotas are separate. Only core remaining
+        # should gate the per-repo language lookups.
+        if "/search/" not in path:
+            remaining = resp.headers.get("X-RateLimit-Remaining")
+            if remaining is not None:
+                try:
+                    LAST_RATE_REMAINING = int(remaining)
+                except ValueError:
+                    pass
         return json.loads(resp.read().decode("utf-8"))
 
 
-MONEY_RE = re.compile(r"(?:\$|USD\s?|USDC\s?)([0-9][0-9,]*(?:\.[0-9]+)?)\s*(k|K|m|M)?")
-# Watcher/grant/backlog noise that flooded the old ranking: skip it.
-NOISE_RE = re.compile(r"policy-blocked|bounty-watch|grant application|backlog", re.I)
-LANGUAGES = {
-    "python": ("python", "django", "flask", "fastapi", "pytest"),
-    "javascript": ("javascript", "node.js", "nodejs", "react", "vue"),
-    "typescript": ("typescript", "next.js", "angular"),
-    "rust": ("rust", "cargo", "solana program", "anchor"),
-    "go": ("golang", " go ", "go module", "golang"),
-    "solidity": ("solidity", "evm", "smart contract", "foundry", "hardhat"),
-    "java": ("java", "spring boot"),
-    "kotlin": ("kotlin",),
-    "c++": ("c++", "cpp", "cmake"),
-    "c": (" ansi c", " c99", " gcc", "makefile"),
-    "ruby": ("ruby", "rails"),
-    "php": (" php", "laravel"),
-    "swift": ("swift", "swiftui"),
-    "shell": (" bash", "shell script", "zsh"),
-}
+def label_names(issue: dict) -> list[str]:
+    return [str(x.get("name", x)) if isinstance(x, dict) else str(x)
+            for x in issue.get("labels", [])]
+
+
+def issue_blob(issue: dict) -> str:
+    return "\n".join([
+        str(issue.get("title") or ""),
+        str(issue.get("body") or ""),
+        "\n".join(label_names(issue)),
+    ])
+
+
+def _scale_amount(amount: str, suffix: str | None) -> float | None:
+    try:
+        value = float(amount.replace(",", ""))
+    except ValueError:
+        return None
+    if suffix in ("k", "K"):
+        value *= 1_000
+    elif suffix in ("m", "M"):
+        value *= 1_000_000
+    return value
+
+
+def _best_amount(text: str, patterns: list) -> float:
+    best = 0.0
+    blob = text or ""
+    for pattern in patterns:
+        for amount, suffix in pattern.findall(blob):
+            value = _scale_amount(amount, suffix)
+            if value is None:
+                continue
+            # A billion-dollar "reward" in a body is a threshold or a
+            # watcher note, not a bounty. Cap what counts as a reward.
+            if 0 < value <= 100_000:
+                best = max(best, value)
+    return best
 
 
 def money_value(text: str) -> float:
-    best = 0.0
-    for amount, suffix in MONEY_RE.findall(text or ""):
-        try:
-            value = float(amount.replace(",", ""))
-        except ValueError:
-            continue
-        if suffix in ("k", "K"):
-            value *= 1_000
-        elif suffix in ("m", "M"):
-            value *= 1_000_000
-        # A billion-dollar "reward" in a body is a threshold or a
-        # watcher note, not a bounty. Cap what counts as a reward.
-        if value <= 100_000:
-            best = max(best, value)
-    return best
+    stated = _best_amount(text, USD_PATTERNS)
+    if stated:
+        return stated
+    return _best_amount(text, BARE_PATTERNS)
+
+
+def issue_reward(issue: dict) -> float:
+    return money_value(issue_blob(issue))
 
 
 def is_aggregator(issue: dict) -> bool:
@@ -148,12 +234,10 @@ def is_aggregator(issue: dict) -> bool:
 
 
 def score_issue(issue: dict) -> int:
-    title, body = issue.get("title", ""), issue.get("body") or ""
-    labels = [str(x.get("name", x)) if isinstance(x, dict) else str(x)
-              for x in issue.get("labels", [])]
+    labels = label_names(issue)
     comments = int(issue.get("comments") or 0)
     score = 10
-    money = money_value(title + "\n" + body)
+    money = issue_reward(issue)
     if money:
         score += min(45, int(money / 100) + 10)
     lowered = {x.lower() for x in labels}
@@ -179,9 +263,26 @@ def score_issue(issue: dict) -> int:
     return max(0, min(100, score))
 
 
-def detect_language(issue: dict) -> str:
-    labels = [str(x.get("name", x)) if isinstance(x, dict) else str(x)
-              for x in issue.get("labels", [])]
+def normalize_language(raw: str | None) -> str:
+    text = str(raw or "").strip().lower()
+    if not text:
+        return ""
+    aliases = {
+        "c++": "c++",
+        "cpp": "c++",
+        "c#": "c#",
+        "csharp": "c#",
+        "js": "javascript",
+        "ts": "typescript",
+        "golang": "go",
+        "shell": "shell",
+        "bash": "shell",
+    }
+    return aliases.get(text, text)
+
+
+def heuristic_language(issue: dict) -> str:
+    labels = label_names(issue)
     repo = repo_of(issue)
     text = " " + " ".join(labels + [str(issue.get("title", "")),
                                      str(issue.get("body") or ""),
@@ -190,6 +291,18 @@ def detect_language(issue: dict) -> str:
         if any(n in text for n in needles):
             return language
     return "unknown"
+
+
+def detect_language(issue: dict, repo_language: str | None = None) -> str:
+    primary = normalize_language(repo_language)
+    if not primary:
+        embedded = issue.get("repository") if isinstance(issue.get("repository"), dict) else {}
+        primary = normalize_language(
+            issue.get("language") or (embedded or {}).get("language")
+        )
+    if primary:
+        return primary
+    return heuristic_language(issue)
 
 
 def repo_of(issue: dict) -> str:
@@ -211,11 +324,12 @@ def iso_updated(issue: dict) -> str:
     return raw.replace("|", "")[:32]
 
 
-def row(issue: dict) -> str:
-    reward = int(money_value(issue.get("title", "") + "\n" + (issue.get("body") or "")))
+def row(issue: dict, language: str | None = None) -> str:
+    reward = int(issue_reward(issue))
+    lang = language if language is not None else detect_language(issue)
     return "|".join([str(reward), clean(repo_of(issue)), clean(issue.get("title", "")),
                      clean(issue.get("html_url", "")), str(int(issue.get("comments") or 0)),
-                     str(score_issue(issue)), detect_language(issue), iso_updated(issue)])
+                     str(score_issue(issue)), lang, iso_updated(issue)])
 
 
 DEMO_ROWS = [
@@ -246,6 +360,177 @@ def write_atomic(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
+def read_json_file(path: Path) -> dict:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def parse_idr_payload(source: str, payload: dict) -> tuple[float, str] | None:
+    """Return (rate, updated_iso) from a known FX API payload."""
+    rate = None
+    updated = ""
+    if source == "open.er-api.com":
+        rates = payload.get("rates") or {}
+        rate = rates.get("IDR")
+        unix = payload.get("time_last_update_unix")
+        if unix:
+            try:
+                updated = datetime.fromtimestamp(int(unix), timezone.utc).isoformat(timespec="seconds")
+            except (TypeError, ValueError, OSError):
+                updated = ""
+        if not updated:
+            updated = str(payload.get("time_last_update_utc") or "")
+    elif source == "frankfurter":
+        rates = payload.get("rates") or {}
+        rate = rates.get("IDR")
+        date = str(payload.get("date") or "")
+        if date:
+            updated = date + "T00:00:00+00:00"
+    elif source.startswith("currency-api"):
+        usd = payload.get("usd") or {}
+        rate = usd.get("idr")
+        date = str(payload.get("date") or "")
+        if date:
+            updated = date + "T00:00:00+00:00"
+    try:
+        value = float(rate)
+    except (TypeError, ValueError):
+        return None
+    if not (1_000 <= value <= 100_000):
+        return None
+    if not updated:
+        updated = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return value, updated
+
+
+def load_fx_cache() -> dict:
+    cached = read_json_file(FX_CACHE)
+    if cached.get("rate"):
+        return cached
+    status = read_json_file(STATUS)
+    if status.get("idr_rate"):
+        return {
+            "rate": status.get("idr_rate"),
+            "updated": status.get("idr_rate_updated") or "",
+            "source": status.get("idr_rate_source") or "cache",
+        }
+    return {}
+
+
+def refresh_idr_rate() -> dict:
+    """Fetch USD→IDR, cache the last good value, fall back when needed."""
+    errors = []
+    for source, url in FX_SOURCES:
+        try:
+            payload = http_get_json(url, timeout=20)
+            parsed = parse_idr_payload(source, payload)
+            if not parsed:
+                errors.append(source + ": no IDR rate")
+                continue
+            rate, updated = parsed
+            cached = {
+                "rate": round(rate, 4),
+                "updated": updated,
+                "source": source,
+            }
+            write_atomic(FX_CACHE, json.dumps(cached) + "\n")
+            return cached
+        except Exception as exc:
+            errors.append(f"{source}: {exc.__class__.__name__}")
+    cached = load_fx_cache()
+    if cached.get("rate"):
+        try:
+            rate = float(cached["rate"])
+        except (TypeError, ValueError):
+            rate = FALLBACK_IDR_RATE
+        return {
+            "rate": rate,
+            "updated": str(cached.get("updated") or ""),
+            "source": str(cached.get("source") or "cache"),
+            "errors": errors[:2],
+        }
+    return {
+        "rate": FALLBACK_IDR_RATE,
+        "updated": "",
+        "source": "fallback",
+        "errors": errors[:2],
+    }
+
+
+def load_lang_cache() -> dict[str, str]:
+    raw = read_json_file(LANG_CACHE)
+    out: dict[str, str] = {}
+    for key, value in raw.items():
+        if isinstance(key, str):
+            out[key.lower()] = normalize_language(value) if value else ""
+    return out
+
+
+def save_lang_cache(cache: dict[str, str]) -> None:
+    write_atomic(LANG_CACHE, json.dumps(cache, sort_keys=True) + "\n")
+
+
+def rate_limit_ok() -> bool:
+    if LAST_RATE_REMAINING is None:
+        return True
+    return LAST_RATE_REMAINING > 2
+
+
+def fetch_repo_language(base: str, repo: str, cache: dict[str, str]) -> str:
+    key = repo.lower()
+    if key in cache:
+        return cache[key]
+    if not rate_limit_ok():
+        return ""
+    try:
+        payload = gateway_get_json(base, "/repos/" + repo)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429):
+            return ""
+        if exc.code == 404:
+            cache[key] = ""
+            return ""
+        return ""
+    except Exception:
+        return ""
+    language = normalize_language(payload.get("language") if isinstance(payload, dict) else "")
+    cache[key] = language
+    return language
+
+
+def resolve_languages(base: str, issues: list[dict]) -> dict[int, str]:
+    cache = load_lang_cache()
+    fetched = 0
+    # Fill unknowns first so a tight rate limit still helps the board.
+    ordered = sorted(issues, key=lambda issue: 0 if heuristic_language(issue) == "unknown" else 1)
+    languages: dict[int, str] = {}
+    for issue in ordered:
+        repo = repo_of(issue)
+        key = repo.lower()
+        primary = cache.get(key, None)
+        if primary is None and fetched < LANG_FETCH_BUDGET and rate_limit_ok():
+            before = LAST_RATE_REMAINING
+            primary = fetch_repo_language(base, repo, cache)
+            if key in cache:
+                fetched += 1
+            elif before != LAST_RATE_REMAINING:
+                fetched += 1
+        languages[int(issue["id"])] = detect_language(issue, primary or None)
+    save_lang_cache(cache)
+    return languages
+
+
+def attach_fx(result: dict) -> dict:
+    fx = refresh_idr_rate()
+    result["idr_rate"] = fx["rate"]
+    result["idr_rate_updated"] = fx.get("updated") or ""
+    result["idr_rate_source"] = fx.get("source") or "fallback"
+    return result
+
+
 def scan_once() -> dict:
     if DEMO_MODE:
         write_atomic(DATA, "\n".join(DEMO_ROWS) + "\n")
@@ -266,8 +551,11 @@ def scan_once() -> dict:
             except Exception as exc:  # keep serving the last good data
                 errors.append(str(exc)[:200])
         if seen:
-            rows = sorted((row(i) for i in seen.values()),
-                          key=lambda r: -int(r.split("|")[5]))
+            languages = resolve_languages(base, list(seen.values()))
+            rows = sorted(
+                (row(issue, languages.get(int(issue["id"]))) for issue in seen.values()),
+                key=lambda r: -int(r.split("|")[5]),
+            )
             write_atomic(DATA, "\n".join(rows) + "\n")
         result = {"connector_match": match, "mode": mode, "count": len(seen),
                   "next_step": public_next_step(match, next_step, gateway),
@@ -277,6 +565,7 @@ def scan_once() -> dict:
     result["updated"] = now.isoformat(timespec="seconds")
     result["poll_seconds"] = POLL_SECONDS
     result["next_scan"] = (now + timedelta(seconds=POLL_SECONDS)).isoformat(timespec="seconds")
+    attach_fx(result)
     write_atomic(STATUS, json.dumps(result) + "\n")
     return result
 
