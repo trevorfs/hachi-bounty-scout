@@ -1,8 +1,4 @@
-# Fly.io app config for Hachi Bounty Scout (24/7).
-# Deploy from GitHub in the Fly dashboard (org hachi-787), or:
-#   fly launch --no-deploy   # first time, keeps this file
-#   fly volumes create scout_data --region sin --size 1
-#   fly deploy
+# Fly.io app config for Hachi Bounty Scout (24/7), Upi edition.
 app = "hachi-bounty-scout"
 primary_region = "sin"
 
@@ -11,7 +7,6 @@ primary_region = "sin"
 
 [env]
   PORT = "8080"
-  SCOUT_DB = "/data/scout.db"
 
 [http_service]
   internal_port = 8080
@@ -26,10 +21,6 @@ primary_region = "sin"
     method = "GET"
     path = "/api/status"
     timeout = "5s"
-
-[[mounts]]
-  source = "scout_data"
-  destination = "/data"
 
 [[vm]]
   size = "shared-cpu-1x"

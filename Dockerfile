@@ -1,26 +1,14 @@
-# Build the React frontend, then serve it from the stdlib Python agent.
-# The built files are also committed under static/ so a Sprite can run
-# `python3 agent.py` with no Node runtime.
-FROM node:22-alpine AS web
-WORKDIR /web
-COPY frontend/package.json frontend/package-lock.json ./
-RUN npm ci --no-audit --no-fund
-COPY frontend/ ./
-RUN npm run build
+# Build the Upi interpreter from the vendored single-file source,
+# then serve main.upi (the website) with the connector shim.
+FROM gcc:14-bookworm AS build
+WORKDIR /build
+COPY upi.c ./
+RUN cc -O2 -o upi upi.c -lm
 
 FROM python:3.12-slim
-
 WORKDIR /app
-
-COPY agent.py ./agent.py
-COPY --from=web /static ./static
-
-ENV PORT=8080 \
-    SCOUT_DB=/data/scout.db \
-    PYTHONUNBUFFERED=1
-
-RUN mkdir -p /data
-
+COPY --from=build /build/upi ./upi
+COPY main.upi connector.py run.sh data.txt ./
+ENV PORT=8080 PYTHONUNBUFFERED=1
 EXPOSE 8080
-
-CMD ["python3", "agent.py"]
+CMD ["sh", "run.sh"]

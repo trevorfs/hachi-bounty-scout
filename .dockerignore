@@ -1,8 +1,9 @@
 .git
 __pycache__/
 *.pyc
-scout.db
 .env
 tests/
 SUBMISSION.md
-frontend/node_modules/
+scan-2026-12-29.md
+/upi
+status.txt

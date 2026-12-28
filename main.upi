@@ -1,0 +1,146 @@
+# Hachi Bounty Scout, written in Upi.
+# The website, ranking, filters and JSON API are this Upi program.
+# connector.py is only the Sprites-connector shim: Upi cannot run
+# sprite-env or read a GitHub search reply yet (strings/http bodies
+# cap at 1024 characters), so the shim discovers the GitHub connector,
+# fetches through its gateway with no Authorization header, and
+# writes data.txt + status.txt. This program re-reads them per request.
+# Run: sh run.sh   (builds ./upi from vendored upi.c if needed)
+# Data line: reward_usd|owner/repo|title|url|comments|score|language
+to drop_first text:
+    let kept be ""
+    let i be 2
+    while i <= length of text:
+        let kept be kept + item i of text
+        let i be i + 1
+    give kept
+
+to safe_number text:
+    when length of text == 0 or length of text > 6:
+        give 0
+    let i be 1
+    while i <= length of text:
+        when not ("0123456789" contains item i of text):
+            give 0
+        let i be i + 1
+    let clean be text
+    while length of clean > 1 and first of clean == "0":
+        let clean be drop_first(clean)
+    give parse json clean
+
+to truncate text and limit:
+    when length of text <= limit:
+        give text
+    let kept be ""
+    let i be 1
+    while i < limit:
+        let kept be kept + item i of text
+        let i be i + 1
+    give kept + "..."
+
+to escape text:
+    let clean be replace "&" with "&amp;" in text
+    let clean be replace "<" with "&lt;" in clean
+    give replace ">" with "&gt;" in clean
+
+to reward_of line:
+    give safe_number(item 1 of split line by "|")
+
+to score_of line:
+    let parts be split line by "|"
+    when length of parts > 5:
+        give safe_number(item 6 of parts)
+    give 0
+
+to query_value query and name:
+    for each part in split query by "&":
+        let pair be split part by "="
+        when length of pair > 1 and item 1 of pair == name:
+            give item 2 of pair
+    give ""
+
+to load_bounties:
+    let path be "data.txt"
+    let lines be empty list
+    when file path exists:
+        for each line in read lines from file path:
+            when length of line > 0 and line contains "|":
+                add line to lines
+    let n be length of lines
+    let i be 1
+    while i < n:
+        let j be 1
+        while j <= n - i:
+            when score_of(item j of lines) < score_of(item (j + 1) of lines):
+                let held be item j of lines
+                set item j of lines to item (j + 1) of lines
+                set item (j + 1) of lines to held
+            let j be j + 1
+        let i be i + 1
+    give lines
+
+to render_item line:
+    let parts be split line by "|"
+    let reward be safe_number(item 1 of parts)
+    let price be "see issue"
+    when reward > 0:
+        let price be "$" + reward
+    let title be escape(truncate(item 3 of parts, 34))
+    let repo be escape(truncate(item 2 of parts, 22))
+    let meta be repo + " - " + item 5 of parts + " comments"
+    when length of parts > 6:
+        let meta be meta + " - score " + item 6 of parts + " - " + item 7 of parts
+    give "<li><b>" + price + "</b><a href=\"" + item 4 of parts + "\">" + title + "</a><div class=n>" + meta + "</div>"
+
+to handle request:
+    when field "path" of request == "/api/status":
+        when file "status.txt" exists:
+            let lines be read lines from file "status.txt"
+            when length of lines > 0:
+                give record with status 200 and body item 1 of lines and type "application/json"
+        give record with status 200 and body "{\"connector_match\":\"unavailable\",\"mode\":\"seed\",\"language\":\"upi\"}" and type "application/json"
+    when field "path" of request == "/api":
+        let all be load_bounties()
+        give record with status 200 and body "{\"name\":\"bounty-scout\",\"language\":\"upi\",\"count\":" + length of all + "}" and type "application/json"
+    when field "path" of request != "/":
+        give record with status 404 and body "not here" and type "text/plain; charset=utf-8"
+    let query be field "query" of request
+    let minimum be safe_number(query_value(query, "min"))
+    let page be safe_number(query_value(query, "p"))
+    when page < 1:
+        let page be 1
+    let shown be empty list
+    for each line in load_bounties():
+        when reward_of(line) >= minimum:
+            add line to shown
+    let total be length of shown
+    let pages be 1
+    while pages * 3 < total:
+        let pages be pages + 1
+    when page > pages:
+        let page be pages
+    let start be (page - 1) * 3 + 1
+    let finish be start + 2
+    when finish > total:
+        let finish be total
+    let items be ""
+    let i be start
+    while i <= finish:
+        let items be items + render_item(item i of shown)
+        let i be i + 1
+    when total == 0:
+        let items be "<li>No bounties at this filter yet."
+    let nav be ""
+    when page > 1:
+        let nav be nav + "<a href=\"/?min=" + minimum + "&p=" + (page - 1) + "\">Prev</a> "
+    when page < pages:
+        let nav be nav + "<a href=\"/?min=" + minimum + "&p=" + (page + 1) + "\">Next</a>"
+    let head be "<!doctype html><meta charset=utf-8><title>Bounty Scout</title><style>body{font:16px system-ui;margin:20px}a{color:#111}li{margin:12px 0}b{float:right}.n{color:#666;font-size:13px}</style>"
+    let intro be "<h1>Bounty Scout</h1><p class=n>Ranked, served by Upi.<br><a href=\"/\">All</a> <a href=\"/?min=25\">$25+</a> <a href=\"/?min=100\">$100+</a> - " + total + " shown, page " + page + "/" + pages + "</p><ol>"
+    let foot be "</ol><p>" + nav + "</p><p class=n>Live via Sprites connector. Refresh for updates.</p>"
+    give head + intro + items + foot
+
+let chosen_port be 8080
+when length of arguments > 0:
+    let chosen_port be item 1 of arguments
+serve website on port chosen_port at "0.0.0.0" with handle
