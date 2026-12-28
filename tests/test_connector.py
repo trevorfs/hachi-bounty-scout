@@ -57,9 +57,56 @@ class ConnectorTests(unittest.TestCase):
                  "repository_url": "https://api.github.com/repos/a/b",
                  "updated_at": "2026-12-29T00:00:00Z"}
         parts = connector.row(issue).split("|")
-        self.assertEqual(len(parts), 7)
+        self.assertEqual(len(parts), 8)
         self.assertEqual(parts[:2], ["100", "a/b"])
         self.assertEqual(parts[6], "python")
+        self.assertEqual(parts[7], "2026-12-29T00:00:00Z")
+
+    def test_language_from_repo_name(self):
+        issue = {"title": "Fix dropped digit", "body": "", "labels": [],
+                 "html_url": "https://github.com/janzeerOrg/janzeer-sdk-python/issues/1",
+                 "repository_url": "https://api.github.com/repos/janzeerOrg/janzeer-sdk-python"}
+        self.assertEqual(connector.detect_language(issue), "python")
+
+    def test_aggregator_repost_is_detected_and_demoted(self):
+        original = {"id": 1, "title": "[bounty] lsp-hover-signatures", "body": "$300 bounty",
+                    "labels": [{"name": "bounty"}], "comments": 0,
+                    "html_url": "https://github.com/bad-antics/lateralus-lang/issues/3280",
+                    "repository_url": "https://api.github.com/repos/bad-antics/lateralus-lang",
+                    "updated_at": "2026-12-28T00:00:00Z"}
+        repost = {"id": 2,
+                  "title": "[Bounty] [BOUNTY $300] bad-antics/lateralus-lang#3280 — lsp-hover-signatures",
+                  "body": "$300", "labels": [{"name": "bounty"}], "comments": 0,
+                  "html_url": "https://github.com/zhangjiayang6835-cyber/bounty-plaza/issues/4630",
+                  "repository_url": "https://api.github.com/repos/zhangjiayang6835-cyber/bounty-plaza",
+                  "updated_at": "2026-12-28T00:00:00Z"}
+        self.assertFalse(connector.is_aggregator(original))
+        self.assertTrue(connector.is_aggregator(repost))
+        self.assertLess(connector.score_issue(repost), connector.score_issue(original))
+        radar = {"title": "Bounty Radar daily report — 2026-12-28", "body": "$30,000",
+                 "labels": [], "comments": 0,
+                 "html_url": "https://github.com/ntab-cc/hackmas-bounty-radar/issues/5",
+                 "repository_url": "https://api.github.com/repos/ntab-cc/hackmas-bounty-radar",
+                 "updated_at": "2026-12-28T00:00:00Z"}
+        self.assertTrue(connector.is_aggregator(radar))
+
+    def test_public_next_step_hides_gateway_url(self):
+        raw = ("Call it at http://sprite.internal/v1/gateway/github/qc7Y8946CsQS80vc9nVu7w. "
+               "Use the connector's usage_snippet")
+        text = connector.public_next_step("connected", raw, "http://sprite.internal/v1/gateway/github/x")
+        self.assertEqual(text, "GitHub connector is connected.")
+        self.assertNotIn("sprite.internal", text)
+        self.assertNotIn("http://", text)
+        leaked = connector.public_next_step("available", raw, None)
+        self.assertNotIn("sprite.internal", leaked)
+        self.assertNotIn("http://", leaked)
+
+    def test_unavailable_next_step_is_public(self):
+        gateway, match, step = connector.discover_gateway("github")
+        if match == "unavailable":
+            text = connector.public_next_step(match, step, gateway)
+            self.assertNotIn("FileNotFoundError", text)
+            self.assertNotIn("sprite.internal", text)
 
 
 if __name__ == "__main__":

@@ -4,11 +4,22 @@ A personal agent for **Fly.io Hack-mas 2026**, now written in
 [Upi](https://github.com/trevorfs/upi-lang) — the owner's own
 programming language that reads like English sentences.
 
-The website, ranking, reward filters and JSON API are `main.upi`
-(backend and API in Upi, a small inline JavaScript frontend with
-search, filters, sorting and a 20-second live re-check). It hunts
-GitHub bounty and security opportunities and serves them ranked
-by score.
+The website and JSON API are `main.upi`. Upi reads `data.txt` on
+every request, ranks the leads, serves `/api/items` and `/api/status`,
+and serves the frontend files in `web/`. The board itself is a small
+**Preact + htm** app (React-compatible, no Node on the Sprite).
+Preact, hooks and htm are vendored under `web/vendor/`. The page
+credits Upi.
+
+## Why this frontend delivery
+
+The Sprite has a C compiler and Python 3, not Node. A Vite/React
+build cannot run there. Embedding the UI in `main.upi` already hit
+Upi's string limits. Serving separate files keeps each asset under
+those limits, needs no CDN, and still lets Upi own every request.
+Vendored UMD builds load with plain `<script>` tags. `upi.c` grew a
+small `asset` response field so Upi can send the PNG link-preview
+card; Upi strings cannot hold binary.
 
 ## The connector part (unchanged)
 
@@ -28,6 +39,13 @@ Tests assert no `Authorization` header is sent. On a regular Fly
 Machine (no `sprite-env`), the shim falls back to unauthenticated
 public GitHub Search, subject to rate limits.
 
+`data.txt` rows are
+`reward|owner/repo|title|url|comments|score|language|updated`.
+The shim writes GitHub `updated_at`, tags languages from labels,
+title, body and repo name, and demotes aggregator repos that
+repost other projects' bounties. `/api/status` `next_step` is a
+public sentence: it does not include the internal gateway URL.
+
 ## Run on a Sprite
 
 ```sh
@@ -39,7 +57,7 @@ sprite-env services create http --port 8080 -- sh run.sh
 `upi.c` is the vendored single-file Upi interpreter (MIT, from
 trevorfs/upi-lang), so a Sprite needs only a C compiler and Python 3
 stdlib. The shim rescans every `SCOUT_POLL_SECONDS` (default 120);
-refresh the page for new finds.
+the page re-checks `/api/items` every 20 seconds.
 
 ## Run locally / demo
 
@@ -48,9 +66,10 @@ sh run.sh                 # builds ./upi if needed, serves :8080
 DEMO_MODE=1 sh run.sh     # labelled demo rows, no connector call
 ```
 
-- `/` — ranked bounties, `?p=2` next page, `/?min=100` reward filter
+- `/` — ranked bounty sheet (Preact)
 - `/api` — count as JSON
-- `/api/status` — connector match, mode, count, last update
+- `/api/items` — ranked leads as JSON
+- `/api/status` — connector match, mode, count, last scan, next refresh
 
 ## Configure
 
@@ -82,6 +101,9 @@ health check on `/api/status`. No volume: the shim rescans on boot.
   program rules, scope, deadlines and payout before doing work.
   Watcher, grant-application and backlog noise is filtered out, and
   body amounts over $100,000 do not count as rewards.
+- Language tags are inferred from issue text and repo name. GitHub
+  Search does not return the repo language, so some rows stay
+  untagged.
 - The Upi server handles one request at a time. A bad request
   (oversized header name or value, too many headers, oversized
   body) gets a 400/413 and the server stays up.
