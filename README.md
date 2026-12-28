@@ -112,7 +112,7 @@ health check on `/api/status`. No volume: the shim rescans on boot.
 - Rupiah figures use the live USD→IDR rate from `/api/status`.
   If every FX source fails, the last cached rate is used, or
   Rp16,000 only when no rate has ever been fetched.
-- A lead with no parsed USD amount is labelled Reward not stated.
+- A lead with no parsed USD amount is labelled not stated.
 - The Upi server handles one request at a time. A bad request
   (oversized header name or value, too many headers, oversized
   body) gets a 400/413 and the server stays up.

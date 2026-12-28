@@ -299,7 +299,7 @@
                 </div>
                 <div className="pay">
                   <b>${money(x.reward)}</b>
-                  <span>${x.reward ? rupiah(x.reward, rate) : "Reward not stated"}</span>
+                  ${x.reward ? html`<span>${rupiah(x.reward, rate)}</span>` : null}
                   <span className="score">score ${x.score}/100</span>
                 </div>
               </article>`;
