@@ -2,8 +2,7 @@
 """Sprites-connector shim for Hachi Bounty Scout.
 
 The website itself is main.upi (Upi). This shim exists only because
-Upi cannot yet run `sprite-env` or read a GitHub search reply (its
-strings/http bodies cap at 1024 characters). It discovers the GitHub
+Upi cannot yet run `sprite-env`. It discovers the GitHub
 Sprites connector, fetches through the gateway WITHOUT an
 Authorization header (the gateway attaches the stored credential
 outside the Sprite, so the token never enters it), and writes

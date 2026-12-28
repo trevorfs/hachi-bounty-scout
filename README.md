@@ -4,9 +4,11 @@ A personal agent for **Fly.io Hack-mas 2026**, now written in
 [Upi](https://github.com/trevorfs/upi-lang) — the owner's own
 programming language that reads like English sentences.
 
-The website, ranking, reward filters, pagination and JSON API are
-`main.upi`. It hunts GitHub bounty and security opportunities and
-serves them ranked by score, 3 per page.
+The website, ranking, reward filters and JSON API are `main.upi`
+(backend and API in Upi, a small inline JavaScript frontend with
+search, filters, sorting and a 20-second live re-check). It hunts
+GitHub bounty and security opportunities and serves them ranked
+by score.
 
 ## The connector part (unchanged)
 
@@ -18,9 +20,8 @@ The agent uses a **GitHub Sprites connector**:
    Authorization header**. The gateway attaches the stored GitHub
    credential outside the Sprite, so the token never enters it.
 
-Why a shim at all: Upi cannot run `sprite-env` yet, and its strings
-and http bodies cap at 1024 characters, while one GitHub search
-reply is far bigger. So `connector.py` does only discovery + fetch +
+Why a shim at all: Upi cannot run `sprite-env` yet. So
+`connector.py` does only discovery + fetch +
 scoring, writes `data.txt` and `status.txt`, and the Upi program
 re-reads them on every request. Everything a visitor sees is Upi.
 Tests assert no `Authorization` header is sent. On a regular Fly
@@ -81,7 +82,7 @@ health check on `/api/status`. No volume: the shim rescans on boot.
   program rules, scope, deadlines and payout before doing work.
   Watcher, grant-application and backlog noise is filtered out, and
   body amounts over $100,000 do not count as rewards.
-- The Upi server handles one request at a time and its 1024-character
-  string cap is why the page shows 3 bounties at a time. Raising
-  that cap in Upi is the upgrade that removes the shim.
+- The Upi server handles one request at a time. A bad request
+  (oversized header name or value, too many headers, oversized
+  body) gets a 400/413 and the server stays up.
 - Read-only against GitHub: never comments or writes anything.
