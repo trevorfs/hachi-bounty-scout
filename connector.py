@@ -152,12 +152,15 @@ def gateway_get_json(gateway: str, path: str, params: dict | None = None) -> dic
         "X-GitHub-Api-Version": "2022-11-28",
     })
     with urllib.request.urlopen(req, timeout=30) as resp:
-        remaining = resp.headers.get("X-RateLimit-Remaining")
-        if remaining is not None:
-            try:
-                LAST_RATE_REMAINING = int(remaining)
-            except ValueError:
-                pass
+        # Search and core quotas are separate. Only core remaining
+        # should gate the per-repo language lookups.
+        if "/search/" not in path:
+            remaining = resp.headers.get("X-RateLimit-Remaining")
+            if remaining is not None:
+                try:
+                    LAST_RATE_REMAINING = int(remaining)
+                except ValueError:
+                    pass
         return json.loads(resp.read().decode("utf-8"))
 
 
