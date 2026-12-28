@@ -158,11 +158,10 @@
             <span>Upi backend · Preact board</span>
           </div>
           <div class="brand">
-            <h1><span>Hachi</span><span>Bounty Scout</span></h1>
+            <h1>Hachi Bounty Scout</h1>
           </div>
           <p class="deck">
-            Open GitHub bounty and security issues, ranked by score.
-            A stated reward is not a promise to pay. Read the issue before you start.
+            GitHub bounty leads, ranked by score. A stated reward is not a promise to pay.
           </p>
         </header>
 
@@ -265,6 +264,19 @@
                 </div>
               </article>`;
           })}
+        </section>
+
+        <section class="upi" id="built-with-upi">
+          <h2>Built with Upi</h2>
+          <p>
+            Upi is a programming language that reads like English sentences.
+            The interpreter that runs it is written in C. <code>main.upi</code> serves this page and the <a href="/api/items">/api</a> endpoints.
+          </p>
+          <pre class="snippet"><code>${`when path == "/api/items":
+    give record with status 200 and body items_json() and type "application/json"`}</code></pre>
+          <p class="upi-link">
+            Language source: <a href="https://github.com/trevorfs/upi-lang" target="_blank" rel="noopener">github.com/trevorfs/upi-lang</a>
+          </p>
         </section>
 
         <footer>
