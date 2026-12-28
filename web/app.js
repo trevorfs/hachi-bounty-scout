@@ -324,8 +324,7 @@
           Backend and API by Upi
           (<a href="/api/items">/api/items</a>,
           <a href="/api/status">/api/status</a>).
-          Frontend is React, vendored, no Node on the Sprite.
-          ${rateNote(status)}.
+          Frontend is React, vendored, no Node on the Sprite. ${rateNote(status)}.
           GitHub Search results are leads, not verified bounties.
         </footer>
       </div>
