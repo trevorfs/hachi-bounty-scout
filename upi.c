@@ -2833,7 +2833,11 @@ static void website_handle_connection(int fd, const char *handler_name,
         char *end = value + strlen(value);
         while (end > value && (end[-1] == ' ' || end[-1] == '\t'))
             *--end = 0;
-        if (!http_header_name_ok(line) || strlen(value) > MAX_HEADER_VALUE) {
+        /* A long header name must be a 400, never a dead server:
+         * record_set would die() on a field name over MAX_FIELD_NAME. */
+        if (!http_header_name_ok(line) ||
+            strlen(line) > MAX_FIELD_NAME ||
+            strlen(value) > MAX_HEADER_VALUE) {
             bad_header = 1;
             break;
         }
@@ -2852,6 +2856,11 @@ static void website_handle_connection(int fd, const char *handler_name,
             expect_continue = 1;
         }
         int at = record_find(headers.record, line);
+        if (at < 0 && headers.record->n >= MAX_FIELDS) {
+            /* Same reason: too many headers is a 400, not a crash. */
+            bad_header = 1;
+            break;
+        }
         if (at >= 0 && headers.record->items[at].kind == VK_STR) {
             char combined[MAX_HEADER_VALUE + 1];
             if (snprintf(combined, sizeof(combined), "%s, %s",
