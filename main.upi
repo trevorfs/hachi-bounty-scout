@@ -1,12 +1,12 @@
-# Bounty Scout: Upi backend, Preact frontend.
+# Bounty Scout: Upi backend, React frontend.
 # Run from the repo root: sh run.sh
 # Then open http://127.0.0.1:8080/
 #
 # Who does what:
 # - Upi is the backend. It reads data.txt on every request, ranks
 #   bounties, serves /api JSON, and serves the static frontend files.
-# - The browser runs a small Preact + htm app (no Node, no build step
-#   on the Sprite). Preact is vendored under web/vendor.
+# - The browser runs a small React + htm app (no Node, no build step
+#   on the Sprite). React and htm are vendored under web/vendor.
 #
 # Data lives in data.txt, one bounty per line:
 # reward|owner/repo|title|url|comments|score|language|updated

@@ -3,3 +3,5 @@ __pycache__/
 .env
 /upi
 status.txt
+fx_cache.json
+lang_cache.json

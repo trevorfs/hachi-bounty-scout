@@ -7,9 +7,8 @@ programming language that reads like English sentences.
 The website and JSON API are `main.upi`. Upi reads `data.txt` on
 every request, ranks the leads, serves `/api/items` and `/api/status`,
 and serves the frontend files in `web/`. The board itself is a small
-**Preact + htm** app (React-compatible, no Node on the Sprite).
-Preact, hooks and htm are vendored under `web/vendor/`. The page
-credits Upi.
+**React + htm** app (no Node on the Sprite). React 18, React DOM and
+htm are vendored under `web/vendor/`. The page credits Upi.
 
 ## Why this frontend delivery
 
@@ -17,7 +16,7 @@ The Sprite has a C compiler and Python 3, not Node. A Vite/React
 build cannot run there. Embedding the UI in `main.upi` already hit
 Upi's string limits. Serving separate files keeps each asset under
 those limits, needs no CDN, and still lets Upi own every request.
-Vendored UMD builds load with plain `<script>` tags. `upi.c` grew a
+Vendored React UMD builds load with plain `<script>` tags. `upi.c` grew a
 small `asset` response field so Upi can send the PNG link-preview
 card; Upi strings cannot hold binary.
 
@@ -41,10 +40,15 @@ public GitHub Search, subject to rate limits.
 
 `data.txt` rows are
 `reward|owner/repo|title|url|comments|score|language|updated`.
-The shim writes GitHub `updated_at`, tags languages from labels,
+The shim writes GitHub `updated_at`, reads USD rewards from the
+issue title, body and labels, tags languages from the repo's
+primary GitHub language (cached per repo) and then from labels,
 title, body and repo name, and demotes aggregator repos that
-repost other projects' bounties. `/api/status` `next_step` is a
-public sentence: it does not include the internal gateway URL.
+repost other projects' bounties. Each scan also refreshes a
+USD→IDR rate from a free public API and stores the last good
+value. `/api/status` includes `idr_rate`, `idr_rate_updated` and
+`idr_rate_source`. `next_step` is a public sentence: it does not
+include the internal gateway URL.
 
 ## Run on a Sprite
 
@@ -66,10 +70,10 @@ sh run.sh                 # builds ./upi if needed, serves :8080
 DEMO_MODE=1 sh run.sh     # labelled demo rows, no connector call
 ```
 
-- `/` — ranked bounty sheet (Preact)
+- `/` — ranked bounty sheet (React)
 - `/api` — count as JSON
 - `/api/items` — ranked leads as JSON
-- `/api/status` — connector match, mode, count, last scan, next refresh
+- `/api/status` — connector match, mode, count, last scan, next refresh, USD→IDR rate
 
 ## Configure
 
@@ -101,9 +105,14 @@ health check on `/api/status`. No volume: the shim rescans on boot.
   program rules, scope, deadlines and payout before doing work.
   Watcher, grant-application and backlog noise is filtered out, and
   body amounts over $100,000 do not count as rewards.
-- Language tags are inferred from issue text and repo name. GitHub
-  Search does not return the repo language, so some rows stay
+- Language tags prefer the repo's primary GitHub language, cached
+  per repo. If that lookup is rate-limited or empty, the shim
+  falls back to issue text and repo name, so some rows stay
   untagged.
+- Rupiah figures use the live USD→IDR rate from `/api/status`.
+  If every FX source fails, the last cached rate is used, or
+  Rp16,000 only when no rate has ever been fetched.
+- A lead with no parsed USD amount is labelled Reward not stated.
 - The Upi server handles one request at a time. A bad request
   (oversized header name or value, too many headers, oversized
   body) gets a 400/413 and the server stays up.
