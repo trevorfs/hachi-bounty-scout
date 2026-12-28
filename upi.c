@@ -2674,12 +2674,45 @@ static Value *website_field(Value *record, const char *name) {
     int at = record_find(record->record, name);
     return at >= 0 ? &record->record->items[at] : NULL;
 }
+/* Disk assets (PNG cards, vendored JS) cannot travel through Upi
+ * strings: those are C strings and stop at the first zero byte.
+ * A handler may give `asset "web/og.png"` and the server sends the
+ * file bytes as-is. Paths stay relative, with no "..". */
+#define MAX_ASSET_BYTES (2 * 1024 * 1024)
+static int website_asset_path_ok(const char *path) {
+    if (!path || !path[0] || path[0] == '/' || path[0] == '\\') return 0;
+    if (strstr(path, "..")) return 0;
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++)
+        if (*p < 32 || *p == '\\') return 0;
+    return 1;
+}
+static char *website_read_asset(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    long n;
+    char *buf;
+    size_t got;
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    n = ftell(f);
+    if (n < 0 || n > MAX_ASSET_BYTES) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    buf = malloc((size_t)n + 1);
+    if (!buf) { fclose(f); die("out of memory"); }
+    got = fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    buf[got] = 0;
+    *out_len = got;
+    return buf;
+}
 static void website_send_response(int fd, Value response, int head_only) {
     int status = 200;
     const char *body = "";
     const char *type = "text/html; charset=utf-8";
     Value *headers = NULL;
     int valid = 1;
+    char *asset_buf = NULL;
+    size_t body_len = 0;
+    int missing_asset = 0;
     if (response.kind == VK_STR) {
         body = response.str;
     } else if (response.kind == VK_RECORD) {
@@ -2694,6 +2727,15 @@ static void website_send_response(int fd, Value response, int head_only) {
             if (v->kind != VK_STR) valid = 0;
             else body = v->str;
         }
+        v = website_field(&response, "asset");
+        if (v) {
+            if (v->kind != VK_STR || !website_asset_path_ok(v->str)) valid = 0;
+            else {
+                asset_buf = website_read_asset(v->str, &body_len);
+                if (!asset_buf) missing_asset = 1;
+                else body = asset_buf;
+            }
+        }
         v = website_field(&response, "type");
         if (!v) v = website_field(&response, "content-type");
         if (v) {
@@ -2706,14 +2748,23 @@ static void website_send_response(int fd, Value response, int head_only) {
     } else {
         valid = 0;
     }
+    if (missing_asset) {
+        free(asset_buf);
+        free_value(response);
+        website_send_simple(fd, 404, "not here\n", head_only);
+        return;
+    }
     if (!valid) {
+        free(asset_buf);
         free_value(response);
         website_send_simple(fd, 500,
             "website handler must give HTML text or a record with "
-            "status, body, type, and headers\n", head_only);
+            "status, body, asset, type, and headers\n", head_only);
         return;
     }
+    if (!asset_buf) body_len = strlen(body);
     if (strlen(type) > 1024) {
+        free(asset_buf);
         free_value(response);
         website_send_simple(fd, 500,
             "website handler gave a bad response header\n", head_only);
@@ -2747,6 +2798,7 @@ static void website_send_response(int fd, Value response, int head_only) {
                 strchr(text, '\r') || strchr(text, '\n')) {
                 free(text);
                 free(out.buf);
+                free(asset_buf);
                 free_value(response);
                 website_send_simple(fd, 500,
                     "website handler gave a bad response header\n",
@@ -2762,11 +2814,12 @@ static void website_send_response(int fd, Value response, int head_only) {
     }
     snprintf(line, sizeof(line),
              "Content-Length: %zu\r\nConnection: close\r\n\r\n",
-             strlen(body));
+             body_len);
     sb_puts(&out, line);
     website_send_all(fd, out.buf, out.len);
     free(out.buf);
-    if (!head_only && body[0]) website_send_all(fd, body, strlen(body));
+    if (!head_only && body_len) website_send_all(fd, body, body_len);
+    free(asset_buf);
     free_value(response);
 }
 static long website_header_end(const char *buf, size_t len) {

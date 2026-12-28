@@ -20,7 +20,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -34,6 +34,16 @@ QUERIES = [q.strip() for q in os.environ.get("SCOUT_QUERIES", "").split(";;") if
     'is:issue is:open label:"good first issue" security',
 ]
 PUBLIC_API = os.environ.get("GITHUB_PUBLIC_API_BASE_URL", "https://api.github.com").rstrip("/")
+URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.I)
+SPRITE_HOST_RE = re.compile(r"sprite\.internal[^\s'\"<>]*", re.I)
+# Titles that point at another repo's issue, e.g.
+# "[Bounty] [BOUNTY $300] bad-antics/lateralus-lang#3280 — …"
+REPOST_TITLE_RE = re.compile(r"\b[\w.-]+/[\w.-]+#\d+")
+AGGREGATOR_REPOS = {
+    "zhangjiayang6835-cyber/bounty-plaza",
+    "bx1-dev/bounty-board",
+    "saidur-droid/mergeearn",
+}
 
 
 def parse_connector_find(payload: dict) -> tuple[str | None, str, str]:
@@ -56,7 +66,7 @@ def discover_gateway(provider: str = "github") -> tuple[str | None, str, str]:
         proc = subprocess.run(["sprite-env", "connectors", "find", provider],
                               capture_output=True, text=True, timeout=20, check=False)
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-        return None, "unavailable", f"sprite-env not usable here ({exc.__class__.__name__}). Run inside a Sprite."
+        return None, "unavailable", "sprite-env is not available here. Using public GitHub Search."
     if proc.returncode != 0:
         return None, "unavailable", (proc.stderr or proc.stdout or "sprite-env failed").strip()[:500]
     try:
@@ -84,13 +94,20 @@ MONEY_RE = re.compile(r"(?:\$|USD\s?|USDC\s?)([0-9][0-9,]*(?:\.[0-9]+)?)\s*(k|K|
 # Watcher/grant/backlog noise that flooded the old ranking: skip it.
 NOISE_RE = re.compile(r"policy-blocked|bounty-watch|grant application|backlog", re.I)
 LANGUAGES = {
-    "python": ("python", "django", "flask", "fastapi"),
+    "python": ("python", "django", "flask", "fastapi", "pytest"),
     "javascript": ("javascript", "node.js", "nodejs", "react", "vue"),
     "typescript": ("typescript", "next.js", "angular"),
     "rust": ("rust", "cargo", "solana program", "anchor"),
-    "go": ("golang", " go ", "go module"),
+    "go": ("golang", " go ", "go module", "golang"),
     "solidity": ("solidity", "evm", "smart contract", "foundry", "hardhat"),
-    "java": ("java", "spring boot", "kotlin"),
+    "java": ("java", "spring boot"),
+    "kotlin": ("kotlin",),
+    "c++": ("c++", "cpp", "cmake"),
+    "c": (" ansi c", " c99", " gcc", "makefile"),
+    "ruby": ("ruby", "rails"),
+    "php": (" php", "laravel"),
+    "swift": ("swift", "swiftui"),
+    "shell": (" bash", "shell script", "zsh"),
 }
 
 
@@ -110,6 +127,24 @@ def money_value(text: str) -> float:
         if value <= 100_000:
             best = max(best, value)
     return best
+
+
+def is_aggregator(issue: dict) -> bool:
+    repo = repo_of(issue).lower()
+    title = str(issue.get("title") or "")
+    if repo in AGGREGATOR_REPOS:
+        return True
+    if "bounty-plaza" in repo or repo.endswith("/bounty-board"):
+        return True
+    if "bounty-radar" in repo or "daily report" in title.lower():
+        return True
+    # A bounty-named repo whose title cites someone else's issue is a
+    # notice board, not the original work.
+    if "bounty" in repo and REPOST_TITLE_RE.search(title):
+        cited = REPOST_TITLE_RE.search(title).group(0).rsplit("#", 1)[0].lower()
+        if cited and cited != repo:
+            return True
+    return False
 
 
 def score_issue(issue: dict) -> int:
@@ -139,14 +174,18 @@ def score_issue(issue: dict) -> int:
             score -= 10
     except Exception:
         pass
+    if is_aggregator(issue):
+        score -= 35
     return max(0, min(100, score))
 
 
 def detect_language(issue: dict) -> str:
     labels = [str(x.get("name", x)) if isinstance(x, dict) else str(x)
               for x in issue.get("labels", [])]
+    repo = repo_of(issue)
     text = " " + " ".join(labels + [str(issue.get("title", "")),
-                                     str(issue.get("body") or "")]).lower() + " "
+                                     str(issue.get("body") or ""),
+                                     repo.replace("/", " ").replace("-", " ").replace("_", " ")]).lower() + " "
     for language, needles in LANGUAGES.items():
         if any(n in text for n in needles):
             return language
@@ -165,18 +204,40 @@ def clean(text: str) -> str:
     return re.sub(r"[|\r\n]+", " ", str(text)).strip()[:120]
 
 
+def iso_updated(issue: dict) -> str:
+    raw = str(issue.get("updated_at") or issue.get("created_at") or "").strip()
+    if not raw:
+        return ""
+    return raw.replace("|", "")[:32]
+
+
 def row(issue: dict) -> str:
     reward = int(money_value(issue.get("title", "") + "\n" + (issue.get("body") or "")))
     return "|".join([str(reward), clean(repo_of(issue)), clean(issue.get("title", "")),
                      clean(issue.get("html_url", "")), str(int(issue.get("comments") or 0)),
-                     str(score_issue(issue)), detect_language(issue)])
+                     str(score_issue(issue)), detect_language(issue), iso_updated(issue)])
 
 
 DEMO_ROWS = [
-    "1000|example/demo|[DEMO] Solidity vault review bounty|https://github.com/example/demo/issues/1|0|95|solidity",
-    "750|example/demo|[DEMO] Rust indexer bounty|https://github.com/example/demo/issues/2|2|88|rust",
-    "100|example/demo|[DEMO] Python docs bounty|https://github.com/example/demo/issues/3|0|70|python",
+    "1000|example/demo|[DEMO] Solidity vault review bounty|https://github.com/example/demo/issues/1|0|95|solidity|2026-12-28T12:00:00Z",
+    "750|example/demo|[DEMO] Rust indexer bounty|https://github.com/example/demo/issues/2|2|88|rust|2026-12-27T09:30:00Z",
+    "100|example/demo|[DEMO] Python docs bounty|https://github.com/example/demo/issues/3|0|70|python|2026-12-26T18:00:00Z",
 ]
+
+
+def public_next_step(match: str, next_step: str, gateway: str | None) -> str:
+    """Status text safe to show a visitor. Never includes a gateway URL."""
+    if gateway:
+        return "GitHub connector is connected."
+    text = URL_RE.sub("", next_step or "")
+    text = SPRITE_HOST_RE.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip(" ;:")
+    if match == "unavailable":
+        return (text[:180] if text else
+                "sprite-env is not available here; using public GitHub Search.")
+    if match != "connected":
+        return text[:180] if text else "GitHub connector is not connected."
+    return text[:180] if text else "GitHub connector is connected."
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -209,10 +270,14 @@ def scan_once() -> dict:
                           key=lambda r: -int(r.split("|")[5]))
             write_atomic(DATA, "\n".join(rows) + "\n")
         result = {"connector_match": match, "mode": mode, "count": len(seen),
-                  "next_step": next_step[:200], "errors": errors[:2]}
+                  "next_step": public_next_step(match, next_step, gateway),
+                  "errors": errors[:2]}
+    now = datetime.now(timezone.utc)
     result["language"] = "upi"
-    result["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    write_atomic(STATUS, json.dumps(result)[:1000] + "\n")
+    result["updated"] = now.isoformat(timespec="seconds")
+    result["poll_seconds"] = POLL_SECONDS
+    result["next_scan"] = (now + timedelta(seconds=POLL_SECONDS)).isoformat(timespec="seconds")
+    write_atomic(STATUS, json.dumps(result) + "\n")
     return result
 
 
