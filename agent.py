@@ -375,20 +375,28 @@ def render_home(params: dict | None = None) -> bytes:
     quiet = sum(1 for i in items if int(i.get("comments") or 0) == 0)
     def options(values, current):
         return "".join(f'<option value="{html.escape(v)}"{" selected" if v == current else ""}>{html.escape(v or "all")}</option>' for v in values)
+    def bukti(i):
+        tags=[]
+        if i.get('reward'): tags.append('reward disebut di issue')
+        if int(i.get('comments') or 0)==0: tags.append('belum ada komentar')
+        if 'fresh' in i.get('reasons',[]): tags.append('baru berubah')
+        if 'bounty label' in i.get('reasons',[]): tags.append('label bounty')
+        return ''.join(f'<span class="bukti">BUKTI · {html.escape(t)}</span>' for t in tags[:3])
     rows = "".join(
-        f"""<article>
-        <div class="score">{i['score']}<small>/100</small></div>
-        <div class="main"><h3><a href="{html.escape(i['url'])}">{html.escape(i['title'])}</a></h3>
-        <p class="meta">{html.escape(i['repo'])} · {i['comments']} comments · updated {html.escape(str(i['updated_at'])[:10])}</p>
-        <p class="why">{html.escape(', '.join(i['reasons']))}</p></div>
-        <div class="side"><strong>{('$' + format(float(i.get('reward') or 0), ',.0f')) if i.get('reward') else 'not stated'}</strong>
-        <span>{html.escape(str(i.get('language') or 'unknown'))}</span></div></article>"""
-        for i in items) or '<p class="empty">No matches. Lower the minimum reward or clear the language filter.</p>'
-    mode = "Demo data" if DEMO_MODE else "Live scan"
-    page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+        f"""<article class="{'top' if n==0 else ''}">
+        <div class="score">{i['score']}<small>/100</small>{'<em>pilihan atas</em>' if n==0 else ''}</div>
+        <div class="main"><p class="cat">{html.escape(i['repo'])} · {html.escape(str(i.get('language') or 'unknown'))}</p>
+        <h3><a href="{html.escape(i['url'])}">{html.escape(i['title'])}</a></h3>
+        <p class="meta">{i['comments']} komentar · berubah {html.escape(str(i['updated_at'])[:10])}</p>
+        <p class="why">{html.escape(', '.join(i['reasons']))}</p><p class="tags">{bukti(i)}</p></div>
+        <div class="side"><strong>{('$' + format(float(i.get('reward') or 0), ',.0f')) if i.get('reward') else 'tidak disebut'}</strong>
+        <span>{('≈ Rp' + format(float(i.get('reward') or 0)*16000/1000000, '.1f').replace('.',',') + ' jt') if i.get('reward') else 'cek issue-nya'}</span></div></article>"""
+        for n,i in enumerate(items)) or '<p class="empty">Nggak ada yang cocok. Turunkan reward minimum atau kosongkan filter bahasa.</p>'
+    mode = "Data demo" if DEMO_MODE else "Scan langsung"
+    page = f"""<!doctype html><html lang="id"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Hachi Bounty Scout</title><style>
-*{{box-sizing:border-box}}body{{font-family:Inter,system-ui,-apple-system,sans-serif;background:#f6f7f9;color:#16181d;margin:0}}
+*{{box-sizing:border-box}}body{{font-family:Inter,system-ui,-apple-system,sans-serif;background:#f4f6f3;color:#16181d;margin:0}}
 .wrap{{max-width:980px;margin:0 auto;padding:40px 20px 64px}}
 header{{display:flex;justify-content:space-between;gap:20px;align-items:start;border-bottom:1px solid #d9dde3;padding-bottom:24px}}
 h1{{font-size:34px;letter-spacing:-.02em;margin:0}}header p{{color:#5b6472;margin:8px 0 0;max-width:620px;line-height:1.5}}
@@ -407,22 +415,30 @@ h3{{margin:0 0 6px;font-size:17px;line-height:1.35}}a{{color:#175cd3;text-decora
 .empty{{background:#fff;border:1px dashed #cbd2dc;border-radius:10px;padding:24px;color:#667085}}
 footer{{color:#667085;font-size:13px;line-height:1.6;margin-top:28px}}
 @media(max-width:760px){{header{{display:block}}.mode{{display:inline-block;margin-top:14px}}.stats,.filters{{grid-template-columns:1fr 1fr}}article{{grid-template-columns:56px 1fr}}.side{{grid-column:2;text-align:left;display:flex;gap:10px}}}}
+.cat{{text-transform:uppercase;letter-spacing:.06em;font-size:12px;color:#667085;margin:0 0 6px}}
+.tags{{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 0}}.bukti{{font-size:11px;font-weight:700;letter-spacing:.03em;background:#eef6e9;border:1px solid #cfe3c2;color:#2f5d1f;border-radius:999px;padding:4px 8px}}
+article.top{{border:2px solid #16181d}}.score em{{display:block;font-style:normal;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;margin-top:6px}}
+.steps{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:0 0 18px}}.step{{background:#16181d;color:#fff;border-radius:10px;padding:16px}}.step b{{display:block;font-size:13px;letter-spacing:.06em;margin-bottom:8px}}.step p{{margin:0;color:#d7dbe2;font-size:14px;line-height:1.5}}
+.faq{{background:#fff;border:1px solid #dfe3e8;border-radius:10px;padding:18px;margin-top:18px}}.faq h2{{font-size:18px;margin:0 0 10px}}.faq p{{color:#475467;line-height:1.6;margin:8px 0}}
+@media(max-width:760px){{.steps{{grid-template-columns:1fr}}}}
 </style></head><body><div class="wrap">
 <header><div><h1>Hachi Bounty Scout</h1>
-<p>Open GitHub bounty and security issues, ranked by stated reward, labels, comment count, and how recently each issue changed. Check the program rules before starting work.</p></div>
-<span class="mode">{mode}</span></header>
-<section class="stats"><div class="stat"><b>{len(items)}</b><span>issues shown</span></div>
-<div class="stat"><b>${total_reward:,.0f}</b><span>stated reward in this view</span></div>
-<div class="stat"><b>{quiet}</b><span>with no comments yet</span></div></section>
+<p>Bounty GitHub yang masih terbuka, diurutkan dari reward yang disebut, label, jumlah komentar, dan kapan terakhir berubah. Baca aturan programnya dulu sebelum mulai kerja.</p></div>
+<span class="mode">{mode} · update manual</span></header>
+<section class="stats"><div class="stat"><b>{len(items)}</b><span>issue tampil</span></div>
+<div class="stat"><b>${total_reward:,.0f}</b><span>total reward yang disebut</span></div>
+<div class="stat"><b>{quiet}</b><span>belum ada komentar</span></div></section>
 <form class="filters" method="get" action="/">
-<label>Minimum reward (USD)<input name="min_reward" type="number" min="0" step="50" value="{min_reward:.0f}"></label>
-<label>Language<select name="language">{options([''] + languages, language)}</select></label>
-<label>Search title or repo<input name="q" value="{html.escape(query)}" placeholder="wallet, python, security"></label>
-<label>Sort<select name="sort">{options(['score','reward','comments','newest'], sort)}</select></label>
-<button type="submit">Apply</button></form>
-<form method="post" action="/scan"><button class="scan" type="submit">Scan GitHub again</button></form>
+<label>Reward minimum (USD)<input name="min_reward" type="number" min="0" step="50" value="{min_reward:.0f}"></label>
+<label>Bahasa<select name="language">{options([''] + languages, language)}</select></label>
+<label>Cari judul atau repo<input name="q" value="{html.escape(query)}" placeholder="wallet, python, security"></label>
+<label>Urutkan<select name="sort">{options(['score','reward','comments','newest'], sort)}</select></label>
+<button type="submit">Saring</button></form>
+<section class="steps"><div class="step"><b>01 / SCAN</b><p>Agent mencari issue bounty dan security yang masih terbuka di GitHub.</p></div><div class="step"><b>02 / SARING</b><p>Saring reward minimum dan bahasa. Yang belum ramai komentar naik duluan.</p></div><div class="step"><b>03 / CEK ATURAN</b><p>Buka issue-nya, baca syarat dan cara bayarnya. Jangan kerja sebelum jelas.</p></div></section>
+<form method="post" action="/scan"><button class="scan" type="submit">Scan GitHub lagi</button></form>
 {rows}
-<footer>Reward and language are read from the issue title, body, and labels. “Not stated” means the issue did not name a dollar amount. This list is a starting point, not proof that a bounty will pay.</footer>
+<section class="faq"><h2>Yang sering ditanyakan</h2><p><b>Reward-nya pasti dibayar?</b> Nggak bisa dijamin dari daftar ini. Angka diambil dari tulisan di issue; yang menentukan tetap pemilik repo.</p><p><b>Kenapa ada yang “tidak disebut”?</b> Issue-nya nggak menulis angka dolar. Bisa tetap ada bayaran, bisa juga cuma tugas open source biasa.</p></section>
+<footer>Reward dan bahasa dibaca dari judul, isi, dan label issue. “Tidak disebut” artinya issue-nya nggak menulis angka dolar. Estimasi rupiah pakai kurs kasar $1 ≈ Rp16.000. Daftar ini titik mulai, bukan bukti bounty pasti dibayar.</footer>
 </div></body></html>"""
     return page.encode()
 

@@ -67,10 +67,10 @@ class AgentTests(unittest.TestCase):
     def test_home_shows_filters_and_concrete_counts(self):
         agent.scan()
         page = agent.render_home({"min_reward": ["500"], "language": ["solidity"]}).decode()
-        self.assertIn("Minimum reward (USD)", page)
+        self.assertIn("Reward minimum (USD)", page)
         self.assertIn("Solidity vault accounting review", page)
         self.assertNotIn("Python webhook", page)
-        self.assertIn("not proof that a bounty will pay", page)
+        self.assertIn("bukan bukti bounty pasti dibayar", page)
 
 if __name__ == "__main__":
     unittest.main()
