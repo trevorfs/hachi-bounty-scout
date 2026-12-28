@@ -50,6 +50,8 @@ class Opportunity:
     body: str
     score: int
     reasons: list[str]
+    reward: float = 0
+    language: str = "unknown"
     first_seen: str = ""
     last_seen: str = ""
 
@@ -183,15 +185,38 @@ def repo_from_issue(issue: dict) -> str:
     return "/".join(parts[:2]) if len(parts) >= 2 else "unknown/unknown"
 
 
+LANGUAGES = {
+    "python": ("python", "django", "flask", "fastapi"),
+    "javascript": ("javascript", "node.js", "nodejs", "react", "vue"),
+    "typescript": ("typescript", "next.js", "angular"),
+    "rust": ("rust", "cargo", "solana program", "anchor"),
+    "go": ("golang", " go ", "go module"),
+    "solidity": ("solidity", "evm", "smart contract", "foundry", "hardhat"),
+    "java": ("java", "spring boot", "kotlin"),
+    "c++": ("c++", "cpp"),
+}
+
+def detect_language(issue: dict) -> str:
+    labels = [str(x.get("name", x)) if isinstance(x, dict) else str(x) for x in issue.get("labels", [])]
+    text = " " + " ".join(labels + [str(issue.get("title", "")), str(issue.get("body") or "")]).lower() + " "
+    for language, needles in LANGUAGES.items():
+        if any(n in text for n in needles):
+            return language
+    return "unknown"
+
 def issue_to_opportunity(issue: dict) -> Opportunity:
     score, reasons = score_issue(issue)
     labels = [str(x.get("name", x)) if isinstance(x, dict) else str(x) for x in issue.get("labels", [])]
+    title = str(issue.get("title", ""))
+    body = (issue.get("body") or "")[:4000]
     return Opportunity(
-        github_id=int(issue["id"]), title=str(issue.get("title", "")),
+        github_id=int(issue["id"]), title=title,
         url=str(issue.get("html_url", "")), repo=repo_from_issue(issue),
         labels=labels, comments=int(issue.get("comments") or 0),
-        updated_at=str(issue.get("updated_at", "")), body=(issue.get("body") or "")[:4000],
+        updated_at=str(issue.get("updated_at", "")), body=body,
         score=score, reasons=reasons,
+        reward=money_value(title + "\n" + body),
+        language=detect_language(issue),
     )
 
 
@@ -201,7 +226,13 @@ def connect() -> sqlite3.Connection:
     conn.execute("""CREATE TABLE IF NOT EXISTS opportunities(
         github_id INTEGER PRIMARY KEY, title TEXT, url TEXT, repo TEXT,
         labels TEXT, comments INTEGER, updated_at TEXT, body TEXT,
-        score INTEGER, reasons TEXT, first_seen TEXT, last_seen TEXT)""")
+        score INTEGER, reasons TEXT, first_seen TEXT, last_seen TEXT,
+        reward REAL DEFAULT 0, language TEXT DEFAULT 'unknown')""")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(opportunities)")}
+    if "reward" not in cols:
+        conn.execute("ALTER TABLE opportunities ADD COLUMN reward REAL DEFAULT 0")
+    if "language" not in cols:
+        conn.execute("ALTER TABLE opportunities ADD COLUMN language TEXT DEFAULT 'unknown'")
     conn.execute("""CREATE TABLE IF NOT EXISTS scans(
         id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, mode TEXT,
         found INTEGER, new_items INTEGER, detail TEXT)""")
@@ -215,43 +246,66 @@ def save_opportunities(items: list[Opportunity]) -> int:
             exists = conn.execute("SELECT 1 FROM opportunities WHERE github_id=?", (item.github_id,)).fetchone()
             if not exists:
                 new_items += 1
-            conn.execute("""INSERT INTO opportunities VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+            conn.execute("""INSERT INTO opportunities
+                (github_id,title,url,repo,labels,comments,updated_at,body,score,reasons,first_seen,last_seen,reward,language)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(github_id) DO UPDATE SET title=excluded.title,url=excluded.url,
                 repo=excluded.repo,labels=excluded.labels,comments=excluded.comments,
                 updated_at=excluded.updated_at,body=excluded.body,score=excluded.score,
-                reasons=excluded.reasons,last_seen=excluded.last_seen""",
+                reasons=excluded.reasons,last_seen=excluded.last_seen,
+                reward=excluded.reward,language=excluded.language""",
                 (item.github_id, item.title, item.url, item.repo, json.dumps(item.labels),
                  item.comments, item.updated_at, item.body, item.score,
-                 json.dumps(item.reasons), stamp, stamp))
+                 json.dumps(item.reasons), stamp, stamp, item.reward, item.language))
     conn.close(); return new_items
 
 
-def list_opportunities(limit: int = 50) -> list[dict]:
+def filter_opportunities(items: list[dict], min_reward: float = 0,
+                         language: str = "", query: str = "", sort: str = "score") -> list[dict]:
+    out = []
+    for item in items:
+        if float(item.get("reward") or 0) < min_reward:
+            continue
+        if language and str(item.get("language") or "unknown").lower() != language.lower():
+            continue
+        if query and query.lower() not in (item.get("title", "") + " " + item.get("repo", "")).lower():
+            continue
+        out.append(item)
+    keys = {
+        "score": lambda x: (x["score"], x.get("reward") or 0),
+        "reward": lambda x: (x.get("reward") or 0, x["score"]),
+        "comments": lambda x: (-int(x.get("comments") or 0), x["score"]),
+        "newest": lambda x: x.get("updated_at", ""),
+    }
+    return sorted(out, key=keys.get(sort, keys["score"]), reverse=True)
+
+def list_opportunities(limit: int = 50, min_reward: float = 0,
+                       language: str = "", query: str = "", sort: str = "score") -> list[dict]:
     conn = connect()
-    rows = conn.execute("SELECT * FROM opportunities ORDER BY score DESC, updated_at DESC LIMIT ?", (limit,)).fetchall()
+    rows = conn.execute("SELECT * FROM opportunities").fetchall()
     conn.close()
     out = []
     for row in rows:
         item = dict(row); item["labels"] = json.loads(item["labels"]); item["reasons"] = json.loads(item["reasons"])
+        item.setdefault("reward", 0); item.setdefault("language", "unknown")
         out.append(item)
-    return out
+    return filter_opportunities(out, min_reward, language, query, sort)[:limit]
 
 
 def demo_issues() -> list[dict]:
     stamp = now_iso()
-    return [
-        {"id": 900001, "title": "[DEMO] $500 bounty: harden webhook signature checks",
-         "html_url": "https://github.com/example/demo/issues/1",
-         "repository_url": "https://api.github.com/repos/example/demo",
-         "labels": [{"name": "bounty"}, {"name": "security"}], "comments": 0,
-         "updated_at": stamp, "body": "Demo data only. Deadline Friday. Reward $500."},
-        {"id": 900002, "title": "[DEMO] Good first issue: add connector health check",
-         "html_url": "https://github.com/example/demo/issues/2",
-         "repository_url": "https://api.github.com/repos/example/demo",
-         "labels": [{"name": "good first issue"}], "comments": 2,
-         "updated_at": stamp, "body": "Demo data only."},
+    rows = [
+        (900001, "[DEMO] $500 bounty: Python webhook signature checks", "python", ["bounty", "security", "python"], 0, "Demo data. Deadline Friday. Reward $500. Python service."),
+        (900002, "[DEMO] $250 bounty: TypeScript connector health check", "typescript", ["bounty", "typescript"], 2, "Demo data. Reward $250. TypeScript."),
+        (900003, "[DEMO] $1,000 bounty: Solidity vault accounting review", "solidity", ["bounty", "solidity"], 1, "Demo data. Reward $1,000. Solidity smart contract."),
+        (900004, "[DEMO] $100 bounty: Rust CLI error messages", "rust", ["bounty", "rust"], 0, "Demo data. Reward $100. Rust."),
+        (900005, "[DEMO] Good first issue: Go docs example", "go", ["good first issue", "go"], 3, "Demo data. Golang example, no reward stated."),
+        (900006, "[DEMO] $750 bounty: JavaScript wallet connector tests", "javascript", ["bounty", "javascript"], 14, "Demo data. Reward $750. JavaScript."),
     ]
-
+    return [{"id": i, "title": t, "html_url": f"https://github.com/example/demo/issues/{i-900000}",
+             "repository_url": "https://api.github.com/repos/example/demo",
+             "labels": [{"name": x} for x in labels], "comments": c,
+             "updated_at": stamp, "body": body} for i, t, _lang, labels, c, body in rows]
 
 def scan() -> dict:
     if DEMO_MODE:
@@ -304,32 +358,73 @@ def digest_text(items: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def render_home() -> bytes:
-    items = list_opportunities()
-    cards = "".join(
-        f"""<article><div class="score">{i['score']}</div><div>
-        <h3><a href="{html.escape(i['url'])}">{html.escape(i['title'])}</a></h3>
-        <p>{html.escape(i['repo'])} · {i['comments']} comments · {html.escape(', '.join(i['reasons']))}</p>
-        <p>{' '.join('<span>'+html.escape(x)+'</span>' for x in i['labels'])}</p></div></article>"""
-        for i in items) or "<p>No scan yet. Press the big red button.</p>"
-    mode = "DEMO DATA" if DEMO_MODE else "GITHUB SCAN MODE"
-    page = f"""<!doctype html><html><head><meta charset="utf-8">
+def render_home(params: dict | None = None) -> bytes:
+    params = params or {}
+    def one(name, default=""):
+        v = params.get(name, [default])
+        return v[0] if isinstance(v, list) and v else str(v or default)
+    try:
+        min_reward = max(0.0, float(one("min_reward", "0") or 0))
+    except ValueError:
+        min_reward = 0.0
+    language, query, sort = one("language"), one("q"), one("sort", "score")
+    all_items = list_opportunities(limit=500)
+    items = filter_opportunities(all_items, min_reward, language, query, sort)
+    languages = sorted({str(i.get("language") or "unknown") for i in all_items})
+    total_reward = sum(float(i.get("reward") or 0) for i in items)
+    quiet = sum(1 for i in items if int(i.get("comments") or 0) == 0)
+    def options(values, current):
+        return "".join(f'<option value="{html.escape(v)}"{" selected" if v == current else ""}>{html.escape(v or "all")}</option>' for v in values)
+    rows = "".join(
+        f"""<article>
+        <div class="score">{i['score']}<small>/100</small></div>
+        <div class="main"><h3><a href="{html.escape(i['url'])}">{html.escape(i['title'])}</a></h3>
+        <p class="meta">{html.escape(i['repo'])} · {i['comments']} comments · updated {html.escape(str(i['updated_at'])[:10])}</p>
+        <p class="why">{html.escape(', '.join(i['reasons']))}</p></div>
+        <div class="side"><strong>{('$' + format(float(i.get('reward') or 0), ',.0f')) if i.get('reward') else 'not stated'}</strong>
+        <span>{html.escape(str(i.get('language') or 'unknown'))}</span></div></article>"""
+        for i in items) or '<p class="empty">No matches. Lower the minimum reward or clear the language filter.</p>'
+    mode = "Demo data" if DEMO_MODE else "Live scan"
+    page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Hachi Bounty Scout</title><style>
-body{{font-family:ui-rounded,system-ui;background:#123524;color:#fff8e7;margin:0;padding:32px}}
-main{{max-width:900px;margin:auto}}h1{{font-size:clamp(38px,7vw,76px);line-height:.95;margin:.2em 0}}
-.badge{{display:inline-block;background:#c62828;padding:8px 14px;border-radius:999px;font-weight:800}}
-button{{background:#ffd54f;border:0;border-radius:999px;padding:16px 24px;font-size:18px;font-weight:900;cursor:pointer}}
-article{{display:flex;gap:18px;background:#fff8e7;color:#17301f;border-radius:22px;padding:18px;margin:16px 0}}
-.score{{font-size:38px;font-weight:950;color:#c62828}}a{{color:#0b5cad}}span{{background:#dcefe2;border-radius:999px;padding:3px 9px}}
-pre{{white-space:pre-wrap;background:#0b2417;padding:18px;border-radius:18px}}</style></head>
-<body><main><span class="badge">🎄 {mode}</span><h1>Hachi<br>Bounty Scout</h1>
-<p>A personal agent living on a Fly Sprite. It hunts GitHub bounty and security opportunities through a Sprites connector — the GitHub token stays outside the snow globe.</p>
-<form method="post" action="/scan"><button>Scan GitHub</button></form>
-<h2>Ranked opportunities</h2>{cards}<h2>Digest</h2><pre>{html.escape(digest_text(items))}</pre>
-</main></body></html>"""
+*{{box-sizing:border-box}}body{{font-family:Inter,system-ui,-apple-system,sans-serif;background:#f6f7f9;color:#16181d;margin:0}}
+.wrap{{max-width:980px;margin:0 auto;padding:40px 20px 64px}}
+header{{display:flex;justify-content:space-between;gap:20px;align-items:start;border-bottom:1px solid #d9dde3;padding-bottom:24px}}
+h1{{font-size:34px;letter-spacing:-.02em;margin:0}}header p{{color:#5b6472;margin:8px 0 0;max-width:620px;line-height:1.5}}
+.mode{{font-size:13px;border:1px solid #cbd2dc;border-radius:999px;padding:6px 10px;white-space:nowrap;background:#fff}}
+.stats{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:24px 0}}
+.stat{{background:#fff;border:1px solid #dfe3e8;border-radius:10px;padding:16px}}.stat b{{display:block;font-size:26px}}.stat span{{color:#667085;font-size:13px}}
+.filters{{display:grid;grid-template-columns:150px 170px 1fr 150px auto;gap:10px;background:#fff;border:1px solid #dfe3e8;border-radius:10px;padding:14px;margin-bottom:18px}}
+label{{font-size:12px;color:#667085;display:grid;gap:6px}}input,select{{width:100%;padding:10px;border:1px solid #cbd2dc;border-radius:7px;background:#fff;color:#16181d}}
+button{{align-self:end;background:#16181d;color:#fff;border:0;border-radius:7px;padding:11px 16px;font-weight:650;cursor:pointer}}
+.scan{{background:#fff;color:#16181d;border:1px solid #16181d}}
+article{{display:grid;grid-template-columns:72px 1fr 130px;gap:18px;background:#fff;border:1px solid #dfe3e8;border-radius:10px;padding:18px;margin:10px 0;align-items:start}}
+.score{{font-size:28px;font-weight:750}}.score small{{font-size:13px;color:#98a2b3;font-weight:500}}
+h3{{margin:0 0 6px;font-size:17px;line-height:1.35}}a{{color:#175cd3;text-decoration:none}}a:hover{{text-decoration:underline}}
+.meta,.why{{margin:4px 0;color:#667085;font-size:14px;line-height:1.45}}
+.side{{text-align:right;display:grid;gap:5px}}.side strong{{font-size:18px}}.side span{{color:#667085;font-size:13px;text-transform:capitalize}}
+.empty{{background:#fff;border:1px dashed #cbd2dc;border-radius:10px;padding:24px;color:#667085}}
+footer{{color:#667085;font-size:13px;line-height:1.6;margin-top:28px}}
+@media(max-width:760px){{header{{display:block}}.mode{{display:inline-block;margin-top:14px}}.stats,.filters{{grid-template-columns:1fr 1fr}}article{{grid-template-columns:56px 1fr}}.side{{grid-column:2;text-align:left;display:flex;gap:10px}}}}
+</style></head><body><div class="wrap">
+<header><div><h1>Hachi Bounty Scout</h1>
+<p>Open GitHub bounty and security issues, ranked by stated reward, labels, comment count, and how recently each issue changed. Check the program rules before starting work.</p></div>
+<span class="mode">{mode}</span></header>
+<section class="stats"><div class="stat"><b>{len(items)}</b><span>issues shown</span></div>
+<div class="stat"><b>${total_reward:,.0f}</b><span>stated reward in this view</span></div>
+<div class="stat"><b>{quiet}</b><span>with no comments yet</span></div></section>
+<form class="filters" method="get" action="/">
+<label>Minimum reward (USD)<input name="min_reward" type="number" min="0" step="50" value="{min_reward:.0f}"></label>
+<label>Language<select name="language">{options([''] + languages, language)}</select></label>
+<label>Search title or repo<input name="q" value="{html.escape(query)}" placeholder="wallet, python, security"></label>
+<label>Sort<select name="sort">{options(['score','reward','comments','newest'], sort)}</select></label>
+<button type="submit">Apply</button></form>
+<form method="post" action="/scan"><button class="scan" type="submit">Scan GitHub again</button></form>
+{rows}
+<footer>Reward and language are read from the issue title, body, and labels. “Not stated” means the issue did not name a dollar amount. This list is a starting point, not proof that a bounty will pay.</footer>
+</div></body></html>"""
     return page.encode()
-
 
 class Handler(BaseHTTPRequestHandler):
     def send_bytes(self, body: bytes, content_type: str, status: int = 200):
@@ -337,19 +432,25 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == "/health":
+        parsed = urllib.parse.urlparse(self.path)
+        path, params = parsed.path, urllib.parse.parse_qs(parsed.query)
+        if path == "/health":
             self.send_bytes(b'{"ok":true}', "application/json")
-        elif self.path == "/api/items":
-            self.send_bytes(json.dumps(list_opportunities()).encode(), "application/json")
-        elif self.path == "/api/digest":
+        elif path == "/api/items":
+            self.send_bytes(json.dumps(list_opportunities(
+                min_reward=float(params.get("min_reward", ["0"])[0] or 0),
+                language=params.get("language", [""])[0],
+                query=params.get("q", [""])[0],
+                sort=params.get("sort", ["score"])[0])).encode(), "application/json")
+        elif path == "/api/digest":
             self.send_bytes(digest_text(list_opportunities()).encode(), "text/plain; charset=utf-8")
-        elif self.path == "/api/status":
+        elif path == "/api/status":
             gateway, match, next_step = (None, "demo", "Demo mode") if DEMO_MODE else discover_gateway("github")
             self.send_bytes(json.dumps({"demo_mode": DEMO_MODE, "connector_match": match,
                 "gateway_configured": bool(gateway), "next_step": next_step,
                 "queries": QUERIES}).encode(), "application/json")
         else:
-            self.send_bytes(render_home(), "text/html; charset=utf-8")
+            self.send_bytes(render_home(params), "text/html; charset=utf-8")
 
     def do_POST(self):
         if self.path in ("/scan", "/api/scan"):

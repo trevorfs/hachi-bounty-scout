@@ -51,10 +51,26 @@ class AgentTests(unittest.TestCase):
 
     def test_demo_scan_persists_and_digest(self):
         result = agent.scan()
-        self.assertTrue(result["ok"]); self.assertEqual(result["found"], 2)
+        self.assertTrue(result["ok"]); self.assertEqual(result["found"], 6)
         items = agent.list_opportunities()
-        self.assertEqual(len(items), 2)
+        self.assertEqual(len(items), 6)
         self.assertIn("DEMO", agent.digest_text(items))
+
+    def test_reward_and_language_filters(self):
+        agent.scan()
+        python = agent.list_opportunities(min_reward=400, language="python")
+        self.assertEqual(len(python), 1)
+        self.assertEqual(python[0]["reward"], 500)
+        rich = agent.list_opportunities(min_reward=700, sort="reward")
+        self.assertEqual([x["reward"] for x in rich], [1000, 750])
+
+    def test_home_shows_filters_and_concrete_counts(self):
+        agent.scan()
+        page = agent.render_home({"min_reward": ["500"], "language": ["solidity"]}).decode()
+        self.assertIn("Minimum reward (USD)", page)
+        self.assertIn("Solidity vault accounting review", page)
+        self.assertNotIn("Python webhook", page)
+        self.assertIn("not proof that a bounty will pay", page)
 
 if __name__ == "__main__":
     unittest.main()

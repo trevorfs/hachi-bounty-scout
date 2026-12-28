@@ -1,4 +1,4 @@
-# 🎄 Hachi Bounty Scout
+# Hachi Bounty Scout
 
 A personal agent built for **Fly.io Hack-mas 2026** (Dec 26, 2026–Jan 1, 2027).
 
@@ -25,7 +25,7 @@ python3 agent.py --scan                    # one scan, JSON result
 sprite-env services create http --port 8080 -- python3 agent.py
 ```
 
-Then open the Sprite URL. `GET /api/status` shows connector state, `POST /api/scan` scans, `GET /api/items` returns ranked JSON, and `GET /api/digest` returns a plain-text digest.
+Then open the Sprite URL. The page filters by minimum stated reward, language read from labels/title/body, search text, and sort order (score, reward, fewest comments, newest). `GET /api/status` shows connector state, `POST /api/scan` scans, `GET /api/items?min_reward=500&language=python` returns filtered JSON, and `GET /api/digest` returns a plain-text digest.
 
 Sprites 1 note: the gateway base differs (`https://api.sprites.dev/v1/gateway/...` instead of `http://sprite.internal/v1/gateway/...`), but the agent discovers the correct `gateway_base_url` from `sprite-env`, so no code change is needed.
 
@@ -36,7 +36,13 @@ DEMO_MODE=1 python3 agent.py
 # open http://127.0.0.1:8080 and press Scan
 ```
 
-Demo mode uses two sample `[DEMO]` issues and makes no connector call. It exists only so the UI and scoring can be shown before a Fly account/connector is ready. A real Hack-mas submission must show the agent running on a Sprite with the connector connected.
+Demo mode loads six labelled `[DEMO]` issues ($100–$1,000, Python/TypeScript/Solidity/Rust/Go/JavaScript) and makes no connector call. Use it to check the filters before a Fly account is ready:
+
+1. Press **Scan GitHub again**.
+2. Set minimum reward to `500` and language to `solidity`. One issue stays: the $1,000 Solidity example.
+3. Clear the filters and sort by reward. The $1,000 issue is first, then $750.
+
+A real Hack-mas submission must show the agent running on a Sprite with the connector connected.
 
 ## Configure
 
