@@ -5,3 +5,4 @@ scout.db
 .env
 tests/
 SUBMISSION.md
+frontend/node_modules/

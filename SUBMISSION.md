@@ -13,12 +13,12 @@ Official rules: https://fly.io/hackmas/
 
 ## Short description (paste-ready)
 
-Hachi Bounty Scout is a personal agent that lives on a Fly Sprite and hunts GitHub bounty and security opportunities for me. It discovers the GitHub Sprites connector with sprite-env, searches through the gateway with no token on the Sprite, ranks leads by reward, labels, deadline, crowding and freshness, and keeps a persistent SQLite digest on the Sprite disk.
+Hachi Bounty Scout is a personal agent that lives on a Fly Sprite and hunts GitHub bounty and security opportunities for me. It discovers the GitHub Sprites connector with sprite-env, searches through the gateway with no token on the Sprite, ranks leads by reward, labels, deadline, crowding and freshness, refreshes itself every two minutes, pushes live updates to its React page over server-sent events, and keeps a persistent SQLite digest on the Sprite disk.
 
 ## 60-second demo script
 
-1. Show `sprite-env connectors find github --json` → `"match": "connected"` (no token shown).
-2. Open the Sprite URL, press "Scan GitHub through connector".
+1. Show `sprite-env connectors find github` → `"match": "connected"` (no token shown).
+2. Open the Sprite URL. No button to press: the agent refreshes GitHub in the background and the page updates live (show the Live pill and next-check countdown).
 3. Show ranked cards with scores and reasons; open one real issue.
 4. Show `/api/digest` plain-text digest.
 5. Restart/reopen the Sprite URL and show the digest persisted.

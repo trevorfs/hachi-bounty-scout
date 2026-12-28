@@ -6,16 +6,20 @@ Runs on a Fly Sprite. It discovers the GitHub Sprites connector with
 Sprites gateway. No GitHub token ever enters the Sprite and this code never
 sends an Authorization header; the gateway attaches the credential.
 
-Stdlib only, so it runs on a fresh Sprite with no pip install.
+Stdlib only, so it runs on a fresh Sprite with no pip install. A background
+poller refreshes GitHub every SCOUT_POLL_SECONDS (default 120) and pushes
+server-sent events to the React frontend in static/ (source in frontend/),
+so the page updates in place with no manual scan button.
 """
 from __future__ import annotations
 
-import html
 import json
 import os
 import re
 import sqlite3
+import queue
 import subprocess
+import threading
 import sys
 import time
 import urllib.error
@@ -30,12 +34,46 @@ ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("SCOUT_DB", ROOT / "scout.db"))
 PORT = int(os.environ.get("PORT", "8080"))
 DEMO_MODE = os.environ.get("DEMO_MODE", "0") == "1"
+# Background refresh interval. Unauthenticated GitHub Search allows
+# 10 requests/minute; one refresh uses one request per query, so two
+# minutes stays well inside the limit even without the connector.
+POLL_SECONDS = max(60, int(os.environ.get("SCOUT_POLL_SECONDS", "120")))
+STATIC_DIR = ROOT / "static"
 DEFAULT_QUERIES = [
     'is:issue is:open label:bounty',
     'is:issue is:open "bug bounty" in:title,body',
     'is:issue is:open label:"good first issue" security',
 ]
 QUERIES = [q.strip() for q in os.environ.get("SCOUT_QUERIES", "").split(";;") if q.strip()] or DEFAULT_QUERIES
+
+# Live-refresh state, shared between the poller thread and HTTP handlers.
+_state_lock = threading.Lock()
+_state = {"scanning": False, "last_scan_at": None, "next_scan_at": None,
+          "last_result": None}
+_subscribers: list[queue.Queue] = []
+_subscribers_lock = threading.Lock()
+
+
+def _set_state(**changes) -> None:
+    with _state_lock:
+        _state.update(changes)
+
+
+def get_state() -> dict:
+    with _state_lock:
+        return dict(_state)
+
+
+def broadcast(event: str, payload: dict) -> None:
+    """Push a server-sent event to every connected browser."""
+    message = f"event: {event}\ndata: {json.dumps(payload)}\n\n"
+    with _subscribers_lock:
+        subscribers = list(_subscribers)
+    for sub in subscribers:
+        try:
+            sub.put_nowait(message)
+        except queue.Full:
+            pass
 
 
 @dataclass
@@ -307,7 +345,7 @@ def demo_issues() -> list[dict]:
              "labels": [{"name": x} for x in labels], "comments": c,
              "updated_at": stamp, "body": body} for i, t, _lang, labels, c, body in rows]
 
-def scan() -> dict:
+def _scan_once() -> dict:
     if DEMO_MODE:
         items = [issue_to_opportunity(x) for x in demo_issues()]
         new_items = save_opportunities(items)
@@ -349,134 +387,160 @@ def scan() -> dict:
     return result
 
 
+def scan() -> dict:
+    """Run one refresh, record it, and notify connected browsers."""
+    _set_state(scanning=True)
+    try:
+        result = _scan_once()
+    finally:
+        _set_state(scanning=False)
+    _set_state(last_scan_at=now_iso(), last_result=result)
+    broadcast("scan", result)
+    return result
+
+
+def poller(stop: threading.Event | None = None) -> None:
+    """Refresh on a timer so the page never needs a manual scan button."""
+    stop = stop or threading.Event()
+    while not stop.is_set():
+        try:
+            scan()
+        except Exception as exc:  # keep polling after a failed refresh
+            _set_state(last_result={"ok": False, "detail": str(exc)})
+        _set_state(next_scan_at=datetime.fromtimestamp(
+            time.time() + POLL_SECONDS, timezone.utc).isoformat(timespec="seconds"))
+        stop.wait(POLL_SECONDS)
+
+
+def start_poller() -> threading.Thread:
+    thread = threading.Thread(target=poller, name="scout-poller", daemon=True)
+    thread.start()
+    return thread
+
+
 def digest_text(items: list[dict]) -> str:
     if not items:
-        return "No opportunities yet. Run a scan."
+        return "No opportunities yet. The agent refreshes automatically."
     lines = [f"Hachi Bounty Scout — top {min(5, len(items))} opportunities"]
     for item in items[:5]:
         lines.append(f"• [{item['score']}/100] {item['title']} ({item['repo']}) — {', '.join(item['reasons'])}\n  {item['url']}")
     return "\n".join(lines)
 
 
-def render_home(params: dict | None = None) -> bytes:
-    params = params or {}
-    def one(name, default=""):
-        v = params.get(name, [default])
-        return v[0] if isinstance(v, list) and v else str(v or default)
-    try:
-        min_reward = max(0.0, float(one("min_reward", "0") or 0))
-    except ValueError:
-        min_reward = 0.0
-    language, query, sort = one("language"), one("q"), one("sort", "score")
-    all_items = list_opportunities(limit=500)
-    items = filter_opportunities(all_items, min_reward, language, query, sort)
-    languages = sorted({str(i.get("language") or "unknown") for i in all_items})
-    total_reward = sum(float(i.get("reward") or 0) for i in items)
-    quiet = sum(1 for i in items if int(i.get("comments") or 0) == 0)
-    def options(values, current):
-        return "".join(f'<option value="{html.escape(v)}"{" selected" if v == current else ""}>{html.escape(v or "all")}</option>' for v in values)
-    def bukti(i):
-        tags=[]
-        if i.get('reward'): tags.append('reward disebut di issue')
-        if int(i.get('comments') or 0)==0: tags.append('belum ada komentar')
-        if 'fresh' in i.get('reasons',[]): tags.append('baru berubah')
-        if 'bounty label' in i.get('reasons',[]): tags.append('label bounty')
-        return ''.join(f'<span class="bukti">BUKTI · {html.escape(t)}</span>' for t in tags[:3])
-    rows = "".join(
-        f"""<article class="{'top' if n==0 else ''}">
-        <div class="score">{i['score']}<small>/100</small>{'<em>pilihan atas</em>' if n==0 else ''}</div>
-        <div class="main"><p class="cat">{html.escape(i['repo'])} · {html.escape(str(i.get('language') or 'unknown'))}</p>
-        <h3><a href="{html.escape(i['url'])}">{html.escape(i['title'])}</a></h3>
-        <p class="meta">{i['comments']} komentar · berubah {html.escape(str(i['updated_at'])[:10])}</p>
-        <p class="why">{html.escape(', '.join(i['reasons']))}</p><p class="tags">{bukti(i)}</p></div>
-        <div class="side"><strong>{('$' + format(float(i.get('reward') or 0), ',.0f')) if i.get('reward') else 'tidak disebut'}</strong>
-        <span>{('≈ Rp' + format(float(i.get('reward') or 0)*16000/1000000, '.1f').replace('.',',') + ' jt') if i.get('reward') else 'cek issue-nya'}</span></div></article>"""
-        for n,i in enumerate(items)) or '<p class="empty">Nggak ada yang cocok. Turunkan reward minimum atau kosongkan filter bahasa.</p>'
-    mode = "Data demo" if DEMO_MODE else "Scan langsung"
-    page = f"""<!doctype html><html lang="id"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Hachi Bounty Scout</title><style>
-*{{box-sizing:border-box}}body{{font-family:Inter,system-ui,-apple-system,sans-serif;background:#f4f6f3;color:#16181d;margin:0}}
-.wrap{{max-width:980px;margin:0 auto;padding:40px 20px 64px}}
-header{{display:flex;justify-content:space-between;gap:20px;align-items:start;border-bottom:1px solid #d9dde3;padding-bottom:24px}}
-h1{{font-size:34px;letter-spacing:-.02em;margin:0}}header p{{color:#5b6472;margin:8px 0 0;max-width:620px;line-height:1.5}}
-.mode{{font-size:13px;border:1px solid #cbd2dc;border-radius:999px;padding:6px 10px;white-space:nowrap;background:#fff}}
-.stats{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:24px 0}}
-.stat{{background:#fff;border:1px solid #dfe3e8;border-radius:10px;padding:16px}}.stat b{{display:block;font-size:26px}}.stat span{{color:#667085;font-size:13px}}
-.filters{{display:grid;grid-template-columns:150px 170px 1fr 150px auto;gap:10px;background:#fff;border:1px solid #dfe3e8;border-radius:10px;padding:14px;margin-bottom:18px}}
-label{{font-size:12px;color:#667085;display:grid;gap:6px}}input,select{{width:100%;padding:10px;border:1px solid #cbd2dc;border-radius:7px;background:#fff;color:#16181d}}
-button{{align-self:end;background:#16181d;color:#fff;border:0;border-radius:7px;padding:11px 16px;font-weight:650;cursor:pointer}}
-.scan{{background:#fff;color:#16181d;border:1px solid #16181d}}
-article{{display:grid;grid-template-columns:72px 1fr 130px;gap:18px;background:#fff;border:1px solid #dfe3e8;border-radius:10px;padding:18px;margin:10px 0;align-items:start}}
-.score{{font-size:28px;font-weight:750}}.score small{{font-size:13px;color:#98a2b3;font-weight:500}}
-h3{{margin:0 0 6px;font-size:17px;line-height:1.35}}a{{color:#175cd3;text-decoration:none}}a:hover{{text-decoration:underline}}
-.meta,.why{{margin:4px 0;color:#667085;font-size:14px;line-height:1.45}}
-.side{{text-align:right;display:grid;gap:5px}}.side strong{{font-size:18px}}.side span{{color:#667085;font-size:13px;text-transform:capitalize}}
-.empty{{background:#fff;border:1px dashed #cbd2dc;border-radius:10px;padding:24px;color:#667085}}
-footer{{color:#667085;font-size:13px;line-height:1.6;margin-top:28px}}
-@media(max-width:760px){{header{{display:block}}.mode{{display:inline-block;margin-top:14px}}.stats,.filters{{grid-template-columns:1fr 1fr}}article{{grid-template-columns:56px 1fr}}.side{{grid-column:2;text-align:left;display:flex;gap:10px}}}}
-.cat{{text-transform:uppercase;letter-spacing:.06em;font-size:12px;color:#667085;margin:0 0 6px}}
-.tags{{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 0}}.bukti{{font-size:11px;font-weight:700;letter-spacing:.03em;background:#eef6e9;border:1px solid #cfe3c2;color:#2f5d1f;border-radius:999px;padding:4px 8px}}
-article.top{{border:2px solid #16181d}}.score em{{display:block;font-style:normal;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;margin-top:6px}}
-.steps{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:0 0 18px}}.step{{background:#16181d;color:#fff;border-radius:10px;padding:16px}}.step b{{display:block;font-size:13px;letter-spacing:.06em;margin-bottom:8px}}.step p{{margin:0;color:#d7dbe2;font-size:14px;line-height:1.5}}
-.faq{{background:#fff;border:1px solid #dfe3e8;border-radius:10px;padding:18px;margin-top:18px}}.faq h2{{font-size:18px;margin:0 0 10px}}.faq p{{color:#475467;line-height:1.6;margin:8px 0}}
-@media(max-width:760px){{.steps{{grid-template-columns:1fr}}}}
-</style></head><body><div class="wrap">
-<header><div><h1>Hachi Bounty Scout</h1>
-<p>Bounty GitHub yang masih terbuka, diurutkan dari reward yang disebut, label, jumlah komentar, dan kapan terakhir berubah. Baca aturan programnya dulu sebelum mulai kerja.</p></div>
-<span class="mode">{mode} · update manual</span></header>
-<section class="stats"><div class="stat"><b>{len(items)}</b><span>issue tampil</span></div>
-<div class="stat"><b>${total_reward:,.0f}</b><span>total reward yang disebut</span></div>
-<div class="stat"><b>{quiet}</b><span>belum ada komentar</span></div></section>
-<form class="filters" method="get" action="/">
-<label>Reward minimum (USD)<input name="min_reward" type="number" min="0" step="50" value="{min_reward:.0f}"></label>
-<label>Bahasa<select name="language">{options([''] + languages, language)}</select></label>
-<label>Cari judul atau repo<input name="q" value="{html.escape(query)}" placeholder="wallet, python, security"></label>
-<label>Urutkan<select name="sort">{options(['score','reward','comments','newest'], sort)}</select></label>
-<button type="submit">Saring</button></form>
-<section class="steps"><div class="step"><b>01 / SCAN</b><p>Agent mencari issue bounty dan security yang masih terbuka di GitHub.</p></div><div class="step"><b>02 / SARING</b><p>Saring reward minimum dan bahasa. Yang belum ramai komentar naik duluan.</p></div><div class="step"><b>03 / CEK ATURAN</b><p>Buka issue-nya, baca syarat dan cara bayarnya. Jangan kerja sebelum jelas.</p></div></section>
-<form method="post" action="/scan"><button class="scan" type="submit">Scan GitHub lagi</button></form>
-{rows}
-<section class="faq"><h2>Yang sering ditanyakan</h2><p><b>Reward-nya pasti dibayar?</b> Nggak bisa dijamin dari daftar ini. Angka diambil dari tulisan di issue; yang menentukan tetap pemilik repo.</p><p><b>Kenapa ada yang “tidak disebut”?</b> Issue-nya nggak menulis angka dolar. Bisa tetap ada bayaran, bisa juga cuma tugas open source biasa.</p></section>
-<footer>Reward dan bahasa dibaca dari judul, isi, dan label issue. “Tidak disebut” artinya issue-nya nggak menulis angka dolar. Estimasi rupiah pakai kurs kasar $1 ≈ Rp16.000. Daftar ini titik mulai, bukan bukti bounty pasti dibayar.</footer>
-</div></body></html>"""
-    return page.encode()
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".json": "application/json",
+    ".map": "application/json",
+}
+
+
+def static_file(path: str) -> tuple[bytes, str] | None:
+    """Serve the built React app from static/, with SPA fallback."""
+    relative = "index.html" if path in ("/", "") else path.lstrip("/")
+    candidate = (STATIC_DIR / relative).resolve()
+    if STATIC_DIR.resolve() not in candidate.parents and candidate != STATIC_DIR.resolve():
+        return None
+    if not candidate.is_file():
+        candidate = STATIC_DIR / "index.html"
+    if not candidate.is_file():
+        return None
+    content_type = CONTENT_TYPES.get(candidate.suffix, "application/octet-stream")
+    return candidate.read_bytes(), content_type
+
 
 class Handler(BaseHTTPRequestHandler):
     def send_bytes(self, body: bytes, content_type: str, status: int = 200):
         self.send_response(status); self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
 
+    def send_json(self, payload, status: int = 200):
+        self.send_bytes(json.dumps(payload).encode(), "application/json", status)
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path, params = parsed.path, urllib.parse.parse_qs(parsed.query)
         if path == "/health":
-            self.send_bytes(b'{"ok":true}', "application/json")
+            self.send_json({"ok": True})
         elif path == "/api/items":
-            self.send_bytes(json.dumps(list_opportunities(
-                min_reward=float(params.get("min_reward", ["0"])[0] or 0),
+            try:
+                limit = min(500, max(1, int(params.get("limit", ["50"])[0])))
+                min_reward = float(params.get("min_reward", ["0"])[0] or 0)
+            except ValueError:
+                limit, min_reward = 50, 0.0
+            self.send_json(list_opportunities(
+                limit=limit, min_reward=min_reward,
                 language=params.get("language", [""])[0],
                 query=params.get("q", [""])[0],
-                sort=params.get("sort", ["score"])[0])).encode(), "application/json")
+                sort=params.get("sort", ["score"])[0]))
         elif path == "/api/digest":
             self.send_bytes(digest_text(list_opportunities()).encode(), "text/plain; charset=utf-8")
         elif path == "/api/status":
             gateway, match, next_step = (None, "demo", "Demo mode") if DEMO_MODE else discover_gateway("github")
-            self.send_bytes(json.dumps({"demo_mode": DEMO_MODE, "connector_match": match,
+            state = get_state()
+            self.send_json({
+                "demo_mode": DEMO_MODE, "connector_match": match,
                 "gateway_configured": bool(gateway), "next_step": next_step,
-                "queries": QUERIES}).encode(), "application/json")
+                "queries": QUERIES, "poll_seconds": POLL_SECONDS,
+                "scanning": state["scanning"],
+                "last_scan_at": state["last_scan_at"],
+                "next_scan_at": state["next_scan_at"],
+                "last_result": state["last_result"],
+                "item_count": len(list_opportunities(limit=500)),
+            })
+        elif path == "/api/events":
+            self.stream_events()
+        elif path.startswith("/api/"):
+            self.send_json({"error": "not found"}, 404)
         else:
-            self.send_bytes(render_home(params), "text/html; charset=utf-8")
+            served = static_file(path)
+            if served is None:
+                self.send_bytes(
+                    b"Frontend not built. Run: cd frontend && npm install && npm run build",
+                    "text/plain; charset=utf-8", 503)
+            else:
+                body, content_type = served
+                self.send_bytes(body, content_type)
+
+    def stream_events(self):
+        """Server-sent events: one 'scan' event after each refresh."""
+        events: queue.Queue = queue.Queue(maxsize=16)
+        with _subscribers_lock:
+            _subscribers.append(events)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.wfile.write(b": connected\n\n"); self.wfile.flush()
+            while True:
+                try:
+                    message = events.get(timeout=25)
+                    self.wfile.write(message.encode())
+                except queue.Empty:
+                    self.wfile.write(b": heartbeat\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            with _subscribers_lock:
+                if events in _subscribers:
+                    _subscribers.remove(events)
 
     def do_POST(self):
-        if self.path in ("/scan", "/api/scan"):
+        # Kept for scripts and tests. The web UI has no scan button; the
+        # poller refreshes in the background and pushes SSE updates.
+        if self.path == "/api/scan":
             result = scan()
-            if self.path == "/api/scan":
-                self.send_bytes(json.dumps(result).encode(), "application/json", 200 if result["ok"] else 503)
-            else:
-                self.send_response(303); self.send_header("Location", "/"); self.end_headers()
+            self.send_json(result, 200 if result["ok"] else 503)
         else:
-            self.send_bytes(b"not found", "text/plain", 404)
+            self.send_json({"error": "not found"}, 404)
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
@@ -486,5 +550,6 @@ if __name__ == "__main__":
     if "--scan" in sys.argv:
         print(json.dumps(scan(), indent=2))
     else:
-        print(f"Hachi Bounty Scout on 0.0.0.0:{PORT} demo={DEMO_MODE}")
+        start_poller()
+        print(f"Hachi Bounty Scout on 0.0.0.0:{PORT} demo={DEMO_MODE} poll={POLL_SECONDS}s")
         ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

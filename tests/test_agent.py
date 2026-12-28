@@ -64,13 +64,50 @@ class AgentTests(unittest.TestCase):
         rich = agent.list_opportunities(min_reward=700, sort="reward")
         self.assertEqual([x["reward"] for x in rich], [1000, 750])
 
-    def test_home_shows_filters_and_concrete_counts(self):
-        agent.scan()
-        page = agent.render_home({"min_reward": ["500"], "language": ["solidity"]}).decode()
-        self.assertIn("Reward minimum (USD)", page)
-        self.assertIn("Solidity vault accounting review", page)
-        self.assertNotIn("Python webhook", page)
-        self.assertIn("bukan bukti bounty pasti dibayar", page)
+    def test_react_frontend_is_served(self):
+        served = agent.static_file("/")
+        self.assertIsNotNone(served, "run: cd frontend && npm install && npm run build")
+        body, content_type = served
+        self.assertIn(b'<div id="root">', body)
+        self.assertIn("text/html", content_type)
+        # SPA fallback and path traversal guard
+        self.assertIsNotNone(agent.static_file("/some/route"))
+        self.assertIsNone(agent.static_file("/../agent.py"))  # traversal blocked
+
+    def test_scan_broadcasts_and_records_state(self):
+        import queue as queue_module
+        events = queue_module.Queue()
+        with agent._subscribers_lock:
+            agent._subscribers.append(events)
+        try:
+            result = agent.scan()
+        finally:
+            with agent._subscribers_lock:
+                agent._subscribers.remove(events)
+        self.assertTrue(result["ok"])
+        message = events.get_nowait()
+        self.assertIn("event: scan", message)
+        state = agent.get_state()
+        self.assertFalse(state["scanning"])
+        self.assertIsNotNone(state["last_scan_at"])
+        self.assertEqual(state["last_result"]["found"], 6)
+
+    def test_poller_refreshes_without_manual_scan(self):
+        import threading, time
+        agent._set_state(last_scan_at=None, next_scan_at=None)
+        stop = threading.Event()
+        thread = threading.Thread(target=agent.poller, args=(stop,), daemon=True)
+        thread.start()
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and not agent.get_state()["last_scan_at"]:
+                time.sleep(0.05)
+            state = agent.get_state()
+            self.assertIsNotNone(state["last_scan_at"])
+            self.assertIsNotNone(state["next_scan_at"])
+            self.assertGreaterEqual(agent.POLL_SECONDS, 60)
+        finally:
+            stop.set()
 
 if __name__ == "__main__":
     unittest.main()
