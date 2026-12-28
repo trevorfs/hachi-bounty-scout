@@ -2,7 +2,7 @@
 """Hachi Bounty Scout — a personal agent for Fly.io Hack-mas.
 
 Runs on a Fly Sprite. It discovers the GitHub Sprites connector with
-`sprite-env connectors find github --json` and calls GitHub through the
+`sprite-env connectors find github` and calls GitHub through the
 Sprites gateway. No GitHub token ever enters the Sprite and this code never
 sends an Authorization header; the gateway attaches the credential.
 
@@ -77,7 +77,7 @@ def discover_gateway(provider: str = "github") -> tuple[str | None, str, str]:
         return override.rstrip("/"), "connected", "Gateway override from environment (local test/demo)."
     try:
         proc = subprocess.run(
-            ["sprite-env", "connectors", "find", provider, "--json"],
+            ["sprite-env", "connectors", "find", provider],
             capture_output=True, text=True, timeout=20, check=False,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
@@ -104,6 +104,18 @@ def gateway_get_json(gateway: str, path: str, params: dict | None = None) -> dic
     })
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+PUBLIC_GITHUB_API = os.environ.get("GITHUB_PUBLIC_API_BASE_URL", "https://api.github.com").rstrip("/")
+
+
+def public_github_get_json(path: str, params: dict | None = None) -> dict:
+    """Unauthenticated GitHub Search fallback for regular Fly Machines.
+
+    No token is used. This only reads public issues and is subject to
+    GitHub's unauthenticated search rate limit.
+    """
+    return gateway_get_json(PUBLIC_GITHUB_API, path, params)
 
 
 MONEY_RE = re.compile(r"(?:\$|USD\s?|USDC\s?)([0-9][0-9,]*(?:\.[0-9]+)?)\s*(k|K|m|M)?")
@@ -249,25 +261,32 @@ def scan() -> dict:
                   "detail": "DEMO_MODE sample data; no connector call made."}
     else:
         gateway, match, next_step = discover_gateway("github")
-        if not gateway:
-            result = {"ok": False, "mode": "connector", "found": 0, "new": 0,
-                      "match": match, "detail": next_step or "GitHub connector is not connected to this Sprite."}
-        else:
-            found: dict[int, Opportunity] = {}; errors = []
-            for query in QUERIES:
-                try:
+        found: dict[int, Opportunity] = {}; errors = []
+        for query in QUERIES:
+            try:
+                if gateway:
                     payload = gateway_get_json(gateway, "/search/issues",
                         {"q": query, "sort": "updated", "order": "desc", "per_page": 20})
-                    for issue in payload.get("items", []):
-                        if "pull_request" not in issue:
-                            item = issue_to_opportunity(issue); found[item.github_id] = item
-                except Exception as exc:  # keep other queries alive
-                    errors.append(f"{query}: {exc}")
-            items = sorted(found.values(), key=lambda x: x.score, reverse=True)
-            new_items = save_opportunities(items)
-            result = {"ok": not errors or bool(items), "mode": "github-connector",
-                      "found": len(items), "new": new_items, "match": match,
-                      "detail": "; ".join(errors) if errors else "GitHub searched through the Sprites gateway; no token on this Sprite."}
+                else:
+                    payload = public_github_get_json("/search/issues",
+                        {"q": query, "sort": "updated", "order": "desc", "per_page": 20})
+                for issue in payload.get("items", []):
+                    if "pull_request" not in issue:
+                        item = issue_to_opportunity(issue); found[item.github_id] = item
+            except Exception as exc:  # keep other queries alive
+                errors.append(f"{query}: {exc}")
+        items = sorted(found.values(), key=lambda x: x.score, reverse=True)
+        new_items = save_opportunities(items)
+        if gateway:
+            mode = "github-connector"
+            detail = "; ".join(errors) if errors else "GitHub searched through the Sprites gateway; no token on this Sprite."
+        else:
+            mode = "github-public-fallback"
+            detail = ("; ".join(errors) if errors else
+                      "GitHub public Search fallback (no token); connector unavailable here: " + (next_step or match))
+        result = {"ok": not errors or bool(items), "mode": mode,
+                  "found": len(items), "new": new_items, "match": match,
+                  "detail": detail}
     conn = connect()
     with conn:
         conn.execute("INSERT INTO scans(at,mode,found,new_items,detail) VALUES(?,?,?,?,?)",
@@ -293,7 +312,7 @@ def render_home() -> bytes:
         <p>{html.escape(i['repo'])} · {i['comments']} comments · {html.escape(', '.join(i['reasons']))}</p>
         <p>{' '.join('<span>'+html.escape(x)+'</span>' for x in i['labels'])}</p></div></article>"""
         for i in items) or "<p>No scan yet. Press the big red button.</p>"
-    mode = "DEMO DATA" if DEMO_MODE else "SPRITE CONNECTOR MODE"
+    mode = "DEMO DATA" if DEMO_MODE else "GITHUB SCAN MODE"
     page = f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Hachi Bounty Scout</title><style>
@@ -306,7 +325,7 @@ article{{display:flex;gap:18px;background:#fff8e7;color:#17301f;border-radius:22
 pre{{white-space:pre-wrap;background:#0b2417;padding:18px;border-radius:18px}}</style></head>
 <body><main><span class="badge">🎄 {mode}</span><h1>Hachi<br>Bounty Scout</h1>
 <p>A personal agent living on a Fly Sprite. It hunts GitHub bounty and security opportunities through a Sprites connector — the GitHub token stays outside the snow globe.</p>
-<form method="post" action="/scan"><button>Scan GitHub through connector</button></form>
+<form method="post" action="/scan"><button>Scan GitHub</button></form>
 <h2>Ranked opportunities</h2>{cards}<h2>Digest</h2><pre>{html.escape(digest_text(items))}</pre>
 </main></body></html>"""
     return page.encode()

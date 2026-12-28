@@ -8,7 +8,7 @@ Hachi lives on a Fly Sprite and hunts GitHub bounty, security, and good-first-is
 
 The agent uses a **GitHub Sprites connector**:
 
-1. Inside the Sprite it runs `sprite-env connectors find github --json`.
+1. Inside the Sprite it runs `sprite-env connectors find github`.
 2. If `match` is `connected`, it reads `connector.gateway_base_url`.
 3. It calls GitHub Search through that gateway **without an Authorization header**. The Sprites gateway identifies the Sprite and attaches the stored GitHub credential outside the machine.
 
@@ -20,7 +20,7 @@ Prerequisites: a Fly.io account, a Sprite, and a GitHub connector whose access p
 
 ```sh
 # inside the Sprite, from this project directory
-sprite-env connectors find github --json   # expect "match": "connected"
+sprite-env connectors find github   # expect "match": "connected"
 python3 agent.py --scan                    # one scan, JSON result
 sprite-env services create http --port 8080 -- python3 agent.py
 ```
@@ -71,7 +71,8 @@ fly deploy
 ```
 
 Honest note: the GitHub Sprites connector discovery (`sprite-env`) only
-exists inside a Sprite. On a regular Fly Machine the web UI and digest run
-24/7, but scans report the connector as unavailable unless
-`GITHUB_GATEWAY_BASE_URL` is set. The Hack-mas submission itself must show
-the agent on a Sprite with the connector connected.
+exists inside a Sprite. On a regular Fly Machine, scans automatically fall
+back to unauthenticated public GitHub Search (no token, public issues only,
+subject to GitHub rate limits), so the Scan button works there too. The
+Hack-mas submission itself shows the agent on a Sprite with the connector
+connected.
