@@ -59,10 +59,13 @@ class ConnectorTests(unittest.TestCase):
             "USD 1,000": 1000,
             "USDC 250": 250,
             "💎 Bounty $50": 50,
-            "bounty: 200": 200,
+            "bounty: $200": 200,
             "Reward: $1k": 1000,
             "payout 1k USD": 1000,
             "US$75": 75,
+            "USD$50": 50,
+            "$100": 100,
+            "$7,000": 7000,
             "Algora bounty $1,250": 1250,
         }
         for text, expected in cases.items():
@@ -71,8 +74,16 @@ class ConnectorTests(unittest.TestCase):
 
     def test_reward_parser_ignores_non_usd_token_bounties(self):
         self.assertEqual(connector.money_value("[BOUNTY: 25 RTC] Fix routing"), 0)
+        self.assertEqual(connector.money_value("[BOUNTY: 5-50 RTC] Beacon Atlas"), 0)
+        self.assertEqual(connector.money_value("[BOUNTY: 67 RTC]"), 0)
+        self.assertEqual(
+            connector.money_value("Reward: 200 RTC (~$20.00 USD)"), 0)
         self.assertEqual(connector.money_value("Reward: 20 RTC"), 0)
+        self.assertEqual(connector.money_value("100 AVAX"), 0)
+        self.assertEqual(connector.money_value("bounty: 100 AVAX"), 0)
+        self.assertEqual(connector.money_value("bounty: 200"), 0)
         self.assertEqual(connector.money_value("0.25 SOL or USDC equivalent"), 0)
+        self.assertEqual(connector.money_value("debugger $0300 events"), 0)
         plaza = ("Bounty: $25\nLanguage: Python\n### Coin Reward\n31 coins\n"
                  "### Real Reward\n$25\n")
         self.assertEqual(connector.money_value(plaza), 25)
@@ -88,9 +99,15 @@ class ConnectorTests(unittest.TestCase):
         labeled = {
             "title": "Docs pass",
             "body": "",
-            "labels": ["bounty: 200"],
+            "labels": ["bounty: $200"],
         }
         self.assertEqual(connector.issue_reward(labeled), 200)
+        token_label = {
+            "title": "Docs pass",
+            "body": "",
+            "labels": ["bounty: 200 RTC"],
+        }
+        self.assertEqual(connector.issue_reward(token_label), 0)
 
     def test_row_format_for_upi(self):
         issue = {"title": "$100 Python bounty", "body": "", "labels": [{"name": "bounty"}],
