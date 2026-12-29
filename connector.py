@@ -53,26 +53,23 @@ USER_AGENT = "hachi-bounty-scout-hackmas"
 LAST_RATE_REMAINING: int | None = None
 
 # Amount with optional thousands separators and k/m suffix.
-# (?![0-9]) stops the engine from shrinking "25" to "2" so a later
-# non-USD lookahead can succeed on "[BOUNTY: 25 RTC]".
+# (?![0-9]) stops the engine from shrinking "25" to "2".
 _AMOUNT = r"([0-9][0-9,]*(?:\.[0-9]+)?)(?![0-9])\s*([kKmM])?"
-_NON_USD = r"(?:rtc|sol|eth|btc|bnb|matic|eur|gbp|jpy|cny|inr|aud|cad|nzd|chf)"
-_NOT_TOKEN = r"(?!\s*" + _NON_USD + r"\b)"
-_NOT_UNIT = r"(?![ \t]*(?:coins?|points?|stars?|comments?|issues?)\b)"
+# Token tickers and non-dollar units. A nearby ticker means the
+# figure is not a USD reward, even if a conversion note mentions $.
+_TOKEN = (
+    r"(?:rtc|avax|eth|sol|qi|btc|bnb|matic|atom|dot|ada|xlm|"
+    r"points?|credits?|coins?)"
+)
+_NOT_RANGE = r"(?!\s*[\-–—]\s*[0-9])"
+_NOT_TOKEN = r"(?!\s*" + _TOKEN + r"\b)"
+# Only dollar-marked amounts count. Bare "bounty: 200" is not USD.
 USD_PATTERNS = [
-    re.compile(r"(?:US\s*)?\$\s*" + _AMOUNT + _NOT_TOKEN, re.I),
-    re.compile(r"\b(?:USD|USDC)\s*\$?\s*" + _AMOUNT + _NOT_TOKEN, re.I),
-    re.compile(r"\b" + _AMOUNT + r"\s*(?:USD|USDC|dollars?)\b", re.I),
+    re.compile(r"(?:US\s*)?\$\s*" + _AMOUNT + _NOT_RANGE + _NOT_TOKEN, re.I),
+    re.compile(r"\b(?:USD|USDC)\s*\$?\s*" + _AMOUNT + _NOT_RANGE + _NOT_TOKEN, re.I),
+    re.compile(r"\b" + _AMOUNT + r"\s*(?:USD|USDC|dollars?)\b" + _NOT_RANGE, re.I),
 ]
-# Same-line only: "Coin Reward\\n31 coins" is not a USD bounty.
-BARE_PATTERNS = [
-    re.compile(
-        r"\b(?:bounty|reward|prize|payout)[ \t]*[:\-]?[ \t]*\$?[ \t]*" + _AMOUNT
-        + _NOT_TOKEN + _NOT_UNIT,
-        re.I,
-    ),
-]
-MONEY_PATTERNS = USD_PATTERNS + BARE_PATTERNS
+MONEY_PATTERNS = USD_PATTERNS
 # Watcher/grant/backlog noise that flooded the old ranking: skip it.
 NOISE_RE = re.compile(r"policy-blocked|bounty-watch|grant application|backlog", re.I)
 LANGUAGES = {
@@ -189,11 +186,27 @@ def _scale_amount(amount: str, suffix: str | None) -> float | None:
     return value
 
 
+def _leading_zero_int(amount: str) -> bool:
+    raw = amount.replace(",", "")
+    return "." not in raw and len(raw) > 1 and raw.startswith("0")
+
+
+def _approx_conversion(blob: str, start: int) -> bool:
+    before = blob[max(0, start - 20):start]
+    return bool(re.search(
+        r"(?:~|≈|approx(?:imately)?\.?)\s*(?:US\s*)?\$?\s*$", before, re.I))
+
+
 def _best_amount(text: str, patterns: list) -> float:
     best = 0.0
     blob = text or ""
     for pattern in patterns:
-        for amount, suffix in pattern.findall(blob):
+        for match in pattern.finditer(blob):
+            amount, suffix = match.group(1), match.group(2)
+            if _leading_zero_int(amount):
+                continue
+            if _approx_conversion(blob, match.start()):
+                continue
             value = _scale_amount(amount, suffix)
             if value is None:
                 continue
@@ -205,10 +218,7 @@ def _best_amount(text: str, patterns: list) -> float:
 
 
 def money_value(text: str) -> float:
-    stated = _best_amount(text, USD_PATTERNS)
-    if stated:
-        return stated
-    return _best_amount(text, BARE_PATTERNS)
+    return _best_amount(text, USD_PATTERNS)
 
 
 def issue_reward(issue: dict) -> float:

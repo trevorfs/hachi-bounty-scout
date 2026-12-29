@@ -41,7 +41,9 @@ public GitHub Search, subject to rate limits.
 `data.txt` rows are
 `reward|owner/repo|title|url|comments|score|language|updated`.
 The shim writes GitHub `updated_at`, reads USD rewards from the
-issue title, body and labels, tags languages from the repo's
+issue title, body and labels only when the amount is marked as
+dollars (`$500`, `500 USD`, `USD 1,000`). Token amounts such as
+RTC, AVAX, or SOL are not treated as USD. It tags languages from the repo's
 primary GitHub language (cached per repo) and then from labels,
 title, body and repo name, and demotes aggregator repos that
 repost other projects' bounties. Each scan also refreshes a
