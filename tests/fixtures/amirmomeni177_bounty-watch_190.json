@@ -1,0 +1,17 @@
+{
+ "title": "New in-scope 2026-12-30: 2 program(s) added targets",
+ "body": "# New in-scope assets 2026-12-30\n\n2 bug bounty program(s) added new in-scope targets since the last check.\n\nDashboard: https://bountywatch.hackmestepbro.com/#inscope\n\n### Aikido Security: Bug Bounty Program (`it:aikido/aikido`)  💰 $8000\nhttps://www.intigriti.com/programs/aikido/aikido/detail\n- new in-scope: `Aikido Broker`, `Aikido Device Protection`\n\n### Basecamp (`h1:basecamp`)\nhttps://hackerone.com/basecamp\n- new in-scope: `mcp.basecamp.com`\n\n\ncc @amirmomeni177",
+ "labels": [
+  {
+   "name": "bounty-watch"
+  }
+ ],
+ "comments": 0,
+ "html_url": "https://github.com/amirmomeni177/bounty-watch/issues/190",
+ "repository_url": "https://api.github.com/repos/amirmomeni177/bounty-watch",
+ "updated_at": "2026-12-30T06:58:13Z",
+ "created_at": "2026-12-30T06:47:17Z",
+ "user": {
+  "login": "github-actions[bot]"
+ }
+}
