@@ -42,8 +42,15 @@ public GitHub Search, subject to rate limits.
 `reward|owner/repo|title|url|comments|score|language|updated`.
 The shim writes GitHub `updated_at`, reads USD rewards from the
 issue title, body and labels only when the amount is marked as
-dollars (`$500`, `500 USD`, `USD 1,000`). Token amounts such as
-RTC, AVAX, or SOL are not treated as USD. It tags languages from the repo's
+dollars (`$500`, `500 USD`, `USD 1,000`) or dollar stablecoins
+(`25 USDC`, `40 USDT`). Token amounts such as RTC, AVAX, or SOL
+are not treated as USD. The amount has to be tied to the issue:
+amount labels win, then the title, then body lines that state a
+reward. Amounts inside code blocks, inline code or log-like
+lines, caps such as "up to $8,000" or "1,000 USDC total", and
+figures in bot notifications or digests that list other
+people's bounties (bounty-watch, BountyScout alerts) do not
+count, and those digests are demoted. It tags languages from the repo's
 primary GitHub language (cached per repo) and then from labels,
 title, body and repo name, and demotes aggregator repos that
 repost other projects' bounties. Each scan also refreshes a

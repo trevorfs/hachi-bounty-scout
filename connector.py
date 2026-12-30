@@ -59,15 +59,16 @@ _AMOUNT = r"([0-9][0-9,]*(?:\.[0-9]+)?)(?![0-9])\s*([kKmM])?"
 # figure is not a USD reward, even if a conversion note mentions $.
 _TOKEN = (
     r"(?:rtc|avax|eth|sol|qi|btc|bnb|matic|atom|dot|ada|xlm|"
-    r"points?|credits?|coins?)"
+    r"usdt|dai|points?|credits?|coins?)"
 )
 _NOT_RANGE = r"(?!\s*[\-–—]\s*[0-9])"
 _NOT_TOKEN = r"(?!\s*" + _TOKEN + r"\b)"
 # Only dollar-marked amounts count. Bare "bounty: 200" is not USD.
 USD_PATTERNS = [
     re.compile(r"(?:US\s*)?\$\s*" + _AMOUNT + _NOT_RANGE + _NOT_TOKEN, re.I),
-    re.compile(r"\b(?:USD|USDC)\s*\$?\s*" + _AMOUNT + _NOT_RANGE + _NOT_TOKEN, re.I),
-    re.compile(r"\b" + _AMOUNT + r"\s*(?:USD|USDC|dollars?)\b" + _NOT_RANGE, re.I),
+    # USDC/USDT are dollar stablecoins, so "25 USDC" is a $25 reward.
+    re.compile(r"\b(?:USD|USDC|USDT)\s*\$?\s*" + _AMOUNT + _NOT_RANGE + _NOT_TOKEN, re.I),
+    re.compile(r"\b" + _AMOUNT + r"\s*(?:USD|USDC|USDT|dollars?)\b" + _NOT_RANGE, re.I),
 ]
 MONEY_PATTERNS = USD_PATTERNS
 # Watcher/grant/backlog noise that flooded the old ranking: skip it.
@@ -221,13 +222,174 @@ def money_value(text: str) -> float:
     return _best_amount(text, USD_PATTERNS)
 
 
+# --- Reward context -------------------------------------------------
+#
+# A dollar figure in an issue is only a reward when the text ties it to
+# this issue's bounty. Code, logs, asset ids, caps and the payout range
+# of a company's bug bounty program are not rewards.
+
+FENCED_CODE_RE = re.compile(r"(```|~~~).*?(?:\1|\Z)", re.S)
+INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+
+REWARD_WORD_RE = re.compile(
+    r"bount(?:y|ies)|rewards?|prizes?|payouts?|pays?|paid|compensation|"
+    r"compensated|award(?:ed|s)?|earn|tips?|fund(?:ed|ing)?|sponsors?(?:ed|ship)?|"
+    r"offering|offer|budget|winner|winners|receives?|payment|price|algora|opire|"
+    r"issuehunt|polar|\U0001F48E|\U0001F4B0|\U0001F3AF",
+    re.I,
+)
+# Wording that marks a figure as a limit, a program-wide range, or
+# something other than this issue's payout.
+NOT_REWARD_RE = re.compile(
+    r"\bup\s+to\b|\bcapped\b|\bcaps?\b|\bmaximum\b|\bmax\b|\bminimum\b|\bmin\b|"
+    r"\bper\s+(?:task|issue|bug|report|month|year)\b|\btotal\b|\bbudget\s+cap\b|"
+    r"bug\s+bounty\s+program|bounty\s+programs?|\bprograms?\b|\bin[- ]scope\b|"
+    r"\bcritical\b|\bseverity\b|\bfees?\b|\bgas\b|\bdeposit\b|\bstaked?\b|"
+    r"\bbalance\b|\btvl\b|\bprice\s+of\b|\bcosts?\b|\bsubscription\b",
+    re.I,
+)
+# Lines that look like program output rather than prose.
+LOG_LINE_RE = re.compile(
+    r"=>|->|\bconsole\.log|\btraceback\b|^\s*at\s+\S+\s*\(|\b(?:error|warn|info|debug)\b\s*[:=]|"
+    r"^\s*[\[{].*[:\"].*[\]}]\s*,?\s*$|\bdryrun\b|\bgetxcmfee\b",
+    re.I,
+)
+EXPLICIT_REWARD_RE = re.compile(
+    r"\b(?:rewards?|bount(?:y|ies)|prizes?|payouts?)\b\s*(?:amount)?\s*[:=\-\u2013\u2014]|"
+    r"\U0001F48E\s*bounty|/(?:bounty|reward|tip)\b|\b(?:algora|opire|issuehunt)\b",
+    re.I,
+)
+
+
+def strip_code(text: str) -> str:
+    """Drop fenced code blocks, inline code and HTML comments."""
+    text = HTML_COMMENT_RE.sub(" ", text or "")
+    text = FENCED_CODE_RE.sub("\n", text)
+    return INLINE_CODE_RE.sub(" ", text)
+
+
+def _amounts_with_spans(line: str) -> list[tuple[float, int, int]]:
+    found: dict[tuple[int, int], float] = {}
+    for pattern in USD_PATTERNS:
+        for match in pattern.finditer(line):
+            amount, suffix = match.group(1), match.group(2)
+            if _leading_zero_int(amount):
+                continue
+            if _approx_conversion(line, match.start()):
+                continue
+            value = _scale_amount(amount, suffix)
+            if value is None or not (0 < value <= 100_000):
+                continue
+            found[(match.start(), match.end())] = value
+    return [(v, a, b) for (a, b), v in sorted(found.items())]
+
+
+def _line_candidates(line: str, context: bool) -> list[tuple[float, bool]]:
+    """Return (amount, explicit) pairs from one prose line.
+
+    context=True means the line is a title or label, where a dollar
+    figure is about this issue unless it reads like a cap or program.
+    In a body line the figure also needs reward wording nearby.
+    """
+    if not line.strip() or LOG_LINE_RE.search(line):
+        return []
+    out = []
+    for value, start, end in _amounts_with_spans(line):
+        near = line[max(0, start - 45):end + 30]
+        if NOT_REWARD_RE.search(near):
+            continue
+        explicit = bool(EXPLICIT_REWARD_RE.search(line[max(0, start - 45):start]))
+        if not context and not explicit and not REWARD_WORD_RE.search(near):
+            continue
+        out.append((value, explicit or bool(re.search(
+            r"\b(?:rewards?|bount(?:y|ies)|payouts?)\b", near, re.I))))
+    return out
+
+
+def _pick(cands: list[tuple[float, bool]]) -> float:
+    explicit = [v for v, e in cands if e]
+    if explicit:
+        return explicit[0]
+    return cands[0][0] if cands else 0.0
+
+
 def issue_reward(issue: dict) -> float:
-    return money_value(issue_blob(issue))
+    """USD reward tied to this issue, or 0 when none is stated.
+
+    Order of trust: amount labels, then the title, then body lines
+    that state a reward. Never the largest number in the text.
+    """
+    if is_digest(issue):
+        return 0.0
+    label_cands: list[tuple[float, bool]] = []
+    for name in label_names(issue):
+        label_cands += _line_candidates(strip_code(name), context=True)
+    if label_cands:
+        return _pick(label_cands)
+    title_cands = _line_candidates(strip_code(str(issue.get("title") or "")), context=True)
+    if title_cands:
+        return _pick(title_cands)
+    body = strip_code(str(issue.get("body") or ""))
+    body_cands: list[tuple[float, bool]] = []
+    previous = ""
+    for line in body.splitlines():
+        found = _line_candidates(line, context=False)
+        # Algora-style posts put the amount alone under a "💎 Bounty"
+        # heading, so a bare amount line inherits the heading above it.
+        if (not found and _bare_amount_line(line) and previous
+                and REWARD_WORD_RE.search(previous)
+                and not NOT_REWARD_RE.search(previous)):
+            found = _line_candidates(line, context=True)
+        body_cands += found
+        if line.strip():
+            previous = line
+    return _pick(body_cands)
+
+
+def _bare_amount_line(line: str) -> bool:
+    text = line.strip().strip("*_ ")
+    amounts = _amounts_with_spans(text)
+    if len(amounts) != 1:
+        return False
+    _, start, end = amounts[0]
+    return not text[:start].strip() and not text[end:].strip()
+
+
+ISSUE_LINK_RE = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/issues/\d+", re.I)
+DIGEST_REPO_NAMES = {"bounty-watch", "bountyscout", "bounty-scout", "bountywatch"}
+DIGEST_LABELS = {"bounty-watch", "bounty-alert", "bounty-digest", "digest"}
+DIGEST_TITLE_RE = re.compile(
+    r"bounty\s+alert|new\s+in-scope|scope\s+digest|\bdigest\b|opportunit(?:y|ies|yies)|"
+    r"\b\d+\s+(?:new\s+)?(?:bounties|programs?)\b|scan\s+results|daily\s+report|weekly\s+report",
+    re.I,
+)
+
+
+def is_digest(issue: dict) -> bool:
+    """Bot notifications and digests that list other people's bounties."""
+    repo = repo_of(issue).lower()
+    name = repo.split("/")[-1]
+    if name in DIGEST_REPO_NAMES:
+        return True
+    if {x.lower() for x in label_names(issue)} & DIGEST_LABELS:
+        return True
+    title = str(issue.get("title") or "")
+    if DIGEST_TITLE_RE.search(title):
+        return True
+    body = str(issue.get("body") or "")
+    # Only issues in *other* repositories count: a bounty that links
+    # its own repo's issues or pull requests is not a digest.
+    own_repo = repo
+    others = {m.lower() for m in ISSUE_LINK_RE.findall(body)} - {own_repo}
+    return len(others) >= 4
 
 
 def is_aggregator(issue: dict) -> bool:
     repo = repo_of(issue).lower()
     title = str(issue.get("title") or "")
+    if is_digest(issue):
+        return True
     if repo in AGGREGATOR_REPOS:
         return True
     if "bounty-plaza" in repo or repo.endswith("/bounty-board"):
@@ -251,7 +413,10 @@ def score_issue(issue: dict) -> int:
     if money:
         score += min(45, int(money / 100) + 10)
     lowered = {x.lower() for x in labels}
-    if any("bounty" in x for x in lowered):
+    digest = is_aggregator(issue)
+    # Notification labels such as "bounty-watch"/"bounty-alert" are not
+    # a maintainer marking this issue as a bounty.
+    if not digest and any("bounty" in x and x.lower() not in DIGEST_LABELS for x in lowered):
         score += 25
     if any("good first" in x for x in lowered):
         score += 10
@@ -268,7 +433,7 @@ def score_issue(issue: dict) -> int:
             score -= 10
     except Exception:
         pass
-    if is_aggregator(issue):
+    if digest:
         score -= 35
     return max(0, min(100, score))
 
